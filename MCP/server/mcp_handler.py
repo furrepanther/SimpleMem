@@ -872,6 +872,9 @@ class MCPHandler:
                 "memory_id": row.get("memory_id") or row.get("id"),
                 "entry_id": row.get("entry_id") or row.get("memory_id") or row.get("id"),
                 "content": str(content or ""),
+                "content_sha256": hashlib.sha256(
+                    str(content or "").encode("utf-8")
+                ).hexdigest(),
                 "timestamp": timestamp,
                 "location": metadata.get("location"),
                 "persons": persons,
@@ -943,6 +946,9 @@ class MCPHandler:
         result = {
             "entry_id": entry.entry_id,
             "content": entry.lossless_restatement,
+            "content_sha256": MultiTenantVectorStore.content_sha256(
+                entry.lossless_restatement
+            ),
             "timestamp": entry.timestamp,
             "location": entry.location,
             "persons": entry.persons,
@@ -1743,7 +1749,10 @@ class MCPHandler:
                 },
                 {
                     "name": "memory_delete",
-                    "description": "Delete one memory by entry_id or memory_id.",
+                    "description": (
+                        "Compare-and-delete one memory by entry_id or memory_id. "
+                        "expected_content_sha256 must match the current UTF-8 content bytes."
+                    ),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -1754,6 +1763,14 @@ class MCPHandler:
                             "memory_id": {
                                 "type": "string",
                                 "description": "Alias of entry_id",
+                            },
+                            "expected_content_sha256": {
+                                "type": "string",
+                                "pattern": "^[0-9a-fA-F]{64}$",
+                                "description": (
+                                    "SHA-256 of the exact UTF-8 content bytes returned "
+                                    "by memory_retrieve"
+                                ),
                             },
                         },
                         "required": [],
@@ -2288,6 +2305,17 @@ class MCPHandler:
         entry_id = self._entry_id_arg(args)
         if not entry_id:
             return {"deleted": False, "found": False, "error": "entry_id_required"}
+        expected_content_sha256 = str(
+            args.get("expected_content_sha256", "") or ""
+        ).strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_content_sha256):
+            return {
+                "deleted": False,
+                "found": False,
+                "entry_id": entry_id,
+                "verified": False,
+                "error": "expected_content_sha256_required",
+            }
         route_backend = self._uses_memory_backend_id(entry_id)
         if not route_backend and self._memory_backend_base_url():
             route_backend = (
@@ -2300,6 +2328,7 @@ class MCPHandler:
                     entry_id=entry_id,
                     payload={
                         "reason": str(args.get("reason", "mcp_memory_delete") or ""),
+                        "expected_content_sha256": expected_content_sha256,
                     },
                 )
             except Exception as exc:
@@ -2310,8 +2339,37 @@ class MCPHandler:
                     "error": f"memory_backend_delete_failed:{exc}",
                 }
         else:
-            result = await self.vector_store.delete_entry(self.user.table_name, entry_id)
-        if result.get("deleted") or result.get("queued"):
+            result = await self.vector_store.delete_entry(
+                self.user.table_name,
+                entry_id,
+                expected_content_sha256=expected_content_sha256,
+            )
+        if route_backend and result.get("deleted"):
+            proof_matches = (
+                result.get("verified") is True
+                and result.get("atomic") is True
+                and result.get("absence_verified") is True
+                and str(result.get("entry_id", "")) == entry_id
+                and str(result.get("content_sha256", "")).lower()
+                == expected_content_sha256
+            )
+            if not proof_matches:
+                return {
+                    "deleted": False,
+                    "found": True,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "error": "memory_backend_delete_unverified",
+                }
+        if route_backend and result.get("queued"):
+            return {
+                "deleted": False,
+                "found": True,
+                "entry_id": entry_id,
+                "verified": False,
+                "error": "memory_backend_delete_unverified",
+            }
+        if result.get("deleted"):
             MCPHandler._invalidate_memory_caches()
         return result
 

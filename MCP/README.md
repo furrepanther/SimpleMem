@@ -146,7 +146,7 @@ Mcp-Session-Id: <session-id>
 | `memory_add_batch` | Add multiple dialogues at once |
 | `memory_query` | Query memories and generate AI-synthesized answers (with planning + hybrid retrieval + reflection) |
 | `memory_retrieve` | Retrieve relevant memory entries (returns raw data) |
-| `memory_delete` | Delete one exact memory by ID and return its receipt |
+| `memory_delete` | Compare-and-delete one exact memory by ID; requires `expected_content_sha256` (SHA-256 of the exact UTF-8 content bytes) and returns a verified atomic absence receipt |
 | `memory_update` | Update one exact memory by ID |
 | `memory_cleanup_expired` | Sweep only expired, verified, non-canonical temporary review evidence and return exact-ID receipts |
 | `memory_stats` | Get memory statistics |

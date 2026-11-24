@@ -5,7 +5,10 @@ Uses LanceDB for vector storage with per-user table isolation
 
 import os
 import asyncio
+import hashlib
+import hmac
 import json
+import re
 import threading
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone
@@ -130,6 +133,15 @@ class MultiTenantVectorStore:
         if value is None:
             return ""
         return str(value)
+
+    @staticmethod
+    def content_sha256(content: Any) -> str:
+        """Hash the exact UTF-8 bytes used for the stored memory content."""
+        return hashlib.sha256(str(content or "").encode("utf-8")).hexdigest()
+
+    @classmethod
+    def _content_sha256_from_row(cls, row: Any) -> str:
+        return cls.content_sha256(cls._row_value(row, "lossless_restatement", ""))
 
     @staticmethod
     def _row_value(row: Any, key: str, default: Any = None) -> Any:
@@ -819,29 +831,121 @@ class MultiTenantVectorStore:
             limit=limit,
         )
 
-    async def delete_entry(self, table_name: str, entry_id: str) -> dict[str, Any]:
-        """Delete one entry by ID from a user's table."""
+    def _delete_entry_if_content_matches(
+        self,
+        table_name: str,
+        entry_id: str,
+        expected_content_sha256: str,
+    ) -> dict[str, Any]:
+        """Compare and delete one unique row while holding its write lock.
+
+        LanceDB does not expose a conditional-delete primitive.  The table's
+        single-process mutation lock therefore covers the identity read, the
+        content comparison, the delete, and the exact absence readback.  A
+        duplicate ID is treated as a conflict rather than allowing a broad
+        predicate to delete more than the verified row.
+        """
+        lock = self._table_write_lock(table_name)
+        with lock:
+            table = self._get_table(table_name)
+            if table.count_rows() == 0:
+                return {"found": False, "deleted": False, "entry_id": entry_id}
+            where = f"entry_id = '{self._escape_filter_value(entry_id)}'"
+            matches = table.search().where(where).limit(2).to_pandas()
+            if matches.empty:
+                return {"found": False, "deleted": False, "entry_id": entry_id}
+            if len(matches.index) != 1:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "conflict": True,
+                    "error": "entry_id_not_unique",
+                }
+
+            current_content_sha256 = self._content_sha256_from_row(matches.iloc[0])
+            if not hmac.compare_digest(
+                current_content_sha256, expected_content_sha256
+            ):
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "conflict": True,
+                    "error": "content_sha256_mismatch",
+                    "expected_content_sha256": expected_content_sha256,
+                    "actual_content_sha256": current_content_sha256,
+                }
+
+            try:
+                table.delete(where)
+                remaining = table.search().where(where).limit(1).to_pandas()
+            except Exception as exc:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "error": f"delete_failed:{type(exc).__name__}",
+                }
+            if not remaining.empty:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "error": "absence_unconfirmed",
+                }
+            return {
+                "found": True,
+                "deleted": True,
+                "verified": True,
+                "atomic": True,
+                "entry_id": entry_id,
+                "content_sha256": expected_content_sha256,
+                "absence_verified": True,
+            }
+
+    async def delete_entry(
+        self,
+        table_name: str,
+        entry_id: str,
+        *,
+        expected_content_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Compare-and-delete one entry by ID from a user's table."""
         entry_id = str(entry_id or "").strip()
         if not entry_id:
             return {"found": False, "deleted": False, "error": "entry_id_required"}
-        table = await asyncio.to_thread(self._get_table, table_name)
-        try:
-            if await asyncio.to_thread(table.count_rows) == 0:
-                return {"found": False, "deleted": False, "entry_id": entry_id}
-            existing = await self.get_entry(table_name, entry_id)
-            if existing is None:
-                return {"found": False, "deleted": False, "entry_id": entry_id}
-            where = f"entry_id = '{self._escape_filter_value(entry_id)}'"
-            await asyncio.to_thread(self._delete_records, table_name, where)
-            deleted = await self.get_entry(table_name, entry_id) is None
-            return {"found": True, "deleted": deleted, "entry_id": entry_id}
-        except Exception as e:
-            print(f"Delete entry error: {e}")
+        expected = str(expected_content_sha256 or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
             return {
-                "found": True,
+                "found": False,
                 "deleted": False,
                 "entry_id": entry_id,
-                "error": str(e),
+                "verified": False,
+                "error": "expected_content_sha256_required",
+            }
+        try:
+            return await asyncio.to_thread(
+                self._delete_entry_if_content_matches,
+                table_name,
+                entry_id,
+                expected,
+            )
+        except Exception as exc:
+            return {
+                "found": False,
+                "deleted": False,
+                "entry_id": entry_id,
+                "verified": False,
+                "error": f"delete_failed:{type(exc).__name__}",
             }
 
     async def update_entry(
