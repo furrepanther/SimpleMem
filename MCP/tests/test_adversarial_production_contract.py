@@ -523,6 +523,131 @@ def test_rate_limiter_key_count_is_bounded() -> None:
     assert len(limiter._counts) <= 100
 
 
+def test_rate_limiter_exposes_retry_metadata_and_recovers_after_window() -> None:
+    from server.http_server import _RateLimiter
+
+    clock = [100.0]
+    limiter = _RateLimiter(
+        max_requests=2,
+        window_seconds=10,
+        max_keys=100,
+        clock=lambda: clock[0],
+    )
+
+    first = limiter.check("review-client")
+    second = limiter.check("review-client")
+    rejected = limiter.check("review-client")
+
+    assert first.allowed is True
+    assert first.remaining == 1
+    assert second.allowed is True
+    assert second.remaining == 0
+    assert rejected.allowed is False
+    assert rejected.remaining == 0
+    assert rejected.reset_after_seconds == 10
+    assert len(limiter._counts["review-client"]) == 2
+
+    clock[0] = 110.0
+    recovered = limiter.check("review-client")
+    assert recovered.allowed is True
+    assert recovered.remaining == 1
+    assert recovered.reset_after_seconds == 10
+
+
+def test_rate_limit_middleware_returns_retry_contract_without_downstream_call(
+    monkeypatch,
+) -> None:
+    from fastapi import Response
+    from starlette.requests import Request
+
+    from server import http_server
+
+    clock = [100.0]
+    limiter = http_server._RateLimiter(
+        max_requests=1,
+        window_seconds=60,
+        max_keys=100,
+        clock=lambda: clock[0],
+    )
+    assert limiter.check("127.0.0.1").allowed is True
+    monkeypatch.setattr(http_server, "_request_limiter", limiter)
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/mcp",
+            "raw_path": b"/mcp",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 8000),
+        }
+    )
+
+    async def unexpected_downstream_call(_request):
+        raise AssertionError("rate-limited request reached the downstream handler")
+
+    response = asyncio.run(
+        http_server.rate_limit_middleware(request, unexpected_downstream_call)
+    )
+
+    assert response.status_code == 429
+    assert response.headers["retry-after"] == "60"
+    assert response.headers["ratelimit-limit"] == "1"
+    assert response.headers["ratelimit-remaining"] == "0"
+    assert response.headers["ratelimit-reset"] == "60"
+    assert json.loads(response.body) == {
+        "error": "Too many requests",
+        "code": "rate_limited",
+        "retryable": True,
+        "retry_after_seconds": 60,
+    }
+
+
+def test_rate_limit_middleware_exposes_budget_on_allowed_response(monkeypatch) -> None:
+    from fastapi import Response
+    from starlette.requests import Request
+
+    from server import http_server
+
+    limiter = http_server._RateLimiter(
+        max_requests=2,
+        window_seconds=60,
+        max_keys=100,
+        clock=lambda: 100.0,
+    )
+    monkeypatch.setattr(http_server, "_request_limiter", limiter)
+    request = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/health",
+            "raw_path": b"/api/health",
+            "query_string": b"",
+            "headers": [],
+            "client": ("127.0.0.1", 12345),
+            "server": ("testserver", 8000),
+        }
+    )
+
+    async def downstream_call(_request):
+        return Response(status_code=204)
+
+    response = asyncio.run(http_server.rate_limit_middleware(request, downstream_call))
+
+    assert response.status_code == 204
+    assert response.headers["ratelimit-limit"] == "2"
+    assert response.headers["ratelimit-remaining"] == "1"
+    assert response.headers["ratelimit-reset"] == "60"
+    assert "retry-after" not in response.headers
+
+
 def test_settings_reject_non_local_inference_endpoint(tmp_path) -> None:
     with pytest.raises(ValueError, match="loopback"):
         Settings(

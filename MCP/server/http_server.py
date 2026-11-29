@@ -17,12 +17,14 @@ Streamable HTTP Transport:
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Optional
+from typing import Callable, Optional
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -374,42 +376,85 @@ async def lifespan(app: FastAPI):
 # === Rate Limiter ===
 
 
+@dataclass(frozen=True)
+class _RateLimitDecision:
+    """The admission result exposed to HTTP clients without exposing state."""
+
+    allowed: bool
+    limit: int
+    remaining: int
+    reset_after_seconds: int
+
+
 class _RateLimiter:
-    def __init__(self, max_requests=100, window_seconds=60, max_keys=10000):
-        self._max = max_requests
-        self._window = window_seconds
+    def __init__(
+        self,
+        max_requests=100,
+        window_seconds=60,
+        max_keys=10000,
+        clock: Callable[[], float] | None = None,
+    ):
+        self._max = max(1, int(max_requests))
+        self._window = max(1.0, float(window_seconds))
         self._max_keys = max(100, int(max_keys))
         self._counts: dict[str, list[float]] = {}
+        self._clock = time.monotonic if clock is None else clock
+        self._lock = threading.Lock()
 
-    def is_allowed(self, key: str) -> bool:
-        import time
+    def _reset_after_seconds(self, timestamps: list[float], now: float) -> int:
+        if not timestamps:
+            return 0
+        return max(1, math.ceil(timestamps[0] + self._window - now))
 
-        now = time.time()
-        cutoff = now - self._window
-        timestamps = self._counts.get(key)
-        if timestamps is None:
-            if len(self._counts) >= self._max_keys:
+    def check(self, key: str, *, now: float | None = None) -> _RateLimitDecision:
+        """Atomically admit a request and return retry-safe budget metadata."""
+
+        observed_now = self._clock() if now is None else float(now)
+        with self._lock:
+            cutoff = observed_now - self._window
+            timestamps = self._counts.get(key)
+            if timestamps is None:
+                if len(self._counts) >= self._max_keys:
+                    oldest_key = min(
+                        self._counts,
+                        key=lambda candidate: max(self._counts[candidate], default=0.0),
+                    )
+                    self._counts.pop(oldest_key, None)
+                timestamps = []
+                self._counts[key] = timestamps
+            else:
+                timestamps = [t for t in timestamps if t > cutoff]
+                self._counts[key] = timestamps
+            if len(self._counts) > self._max_keys:
                 oldest_key = min(
                     self._counts,
                     key=lambda candidate: max(self._counts[candidate], default=0.0),
                 )
-                self._counts.pop(oldest_key, None)
-            timestamps = []
-            self._counts[key] = timestamps
-        else:
-            timestamps = [t for t in timestamps if t > cutoff]
-            self._counts[key] = timestamps
-        if len(self._counts) > self._max_keys:
-            oldest_key = min(
-                self._counts,
-                key=lambda candidate: max(self._counts[candidate], default=0.0),
+                if oldest_key != key:
+                    self._counts.pop(oldest_key, None)
+            if len(self._counts[key]) >= self._max:
+                return _RateLimitDecision(
+                    allowed=False,
+                    limit=self._max,
+                    remaining=0,
+                    reset_after_seconds=self._reset_after_seconds(
+                        self._counts[key], observed_now
+                    ),
+                )
+            self._counts[key].append(observed_now)
+            return _RateLimitDecision(
+                allowed=True,
+                limit=self._max,
+                remaining=max(0, self._max - len(self._counts[key])),
+                reset_after_seconds=self._reset_after_seconds(
+                    self._counts[key], observed_now
+                ),
             )
-            if oldest_key != key:
-                self._counts.pop(oldest_key, None)
-        if len(self._counts[key]) >= self._max:
-            return False
-        self._counts[key].append(now)
-        return True
+
+    def is_allowed(self, key: str) -> bool:
+        """Compatibility shim for existing callers that only need admission."""
+
+        return self.check(key).allowed
 
 
 _request_limiter = _RateLimiter(max_requests=100, window_seconds=60)
@@ -445,9 +490,28 @@ app = FastAPI(
 @app.middleware("http")
 async def rate_limit_middleware(request: Request, call_next):
     client_ip = request.client.host if request.client else "unknown"
-    if not _request_limiter.is_allowed(client_ip):
-        return JSONResponse(status_code=429, content={"error": "Too many requests"})
+    decision = _request_limiter.check(client_ip)
+    headers = {
+        "RateLimit-Limit": str(decision.limit),
+        "RateLimit-Remaining": str(decision.remaining),
+        "RateLimit-Reset": str(decision.reset_after_seconds),
+    }
+    if not decision.allowed:
+        retry_after = str(decision.reset_after_seconds)
+        headers["Retry-After"] = retry_after
+        return JSONResponse(
+            status_code=429,
+            content={
+                "error": "Too many requests",
+                "code": "rate_limited",
+                "retryable": True,
+                "retry_after_seconds": decision.reset_after_seconds,
+            },
+            headers=headers,
+        )
     response = await call_next(request)
+    for header_name, header_value in headers.items():
+        response.headers.setdefault(header_name, header_value)
     return response
 
 
