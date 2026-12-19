@@ -62,26 +62,44 @@ class TokenPayload:
     user_id: str
     table_name: str
     created_at: str
-    exp: int  # Expiration timestamp
+    exp: Optional[int] = None
     token_version: int = 0
+    service_principal: Optional[str] = None
 
     def to_dict(self) -> dict:
-        return {
+        payload = {
             "user_id": self.user_id,
             "table_name": self.table_name,
             "created_at": self.created_at,
-            "exp": self.exp,
-            "token_version": self.token_version,
         }
+        if self.exp is not None:
+            payload["exp"] = self.exp
+        payload["token_version"] = self.token_version
+        if self.service_principal is not None:
+            payload["service_principal"] = self.service_principal
+        return payload
 
     @classmethod
     def from_dict(cls, data: dict) -> "TokenPayload":
+        raw_exp = data.get("exp")
+        if raw_exp is None:
+            exp = None
+        elif isinstance(raw_exp, bool):
+            raise ValueError("Token expiration must be an integer")
+        else:
+            exp = int(raw_exp)
+
+        service_principal = data.get("service_principal")
+        if service_principal is not None and not isinstance(service_principal, str):
+            raise ValueError("Token service principal must be a string")
+
         return cls(
             user_id=data["user_id"],
             table_name=data["table_name"],
             created_at=data["created_at"],
-            exp=data["exp"],
+            exp=exp,
             token_version=int(data.get("token_version", 0)),
+            service_principal=service_principal,
         )
 
 

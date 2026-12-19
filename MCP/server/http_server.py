@@ -36,7 +36,7 @@ from fastapi.responses import HTMLResponse, StreamingResponse, JSONResponse
 from pydantic import BaseModel
 
 from .auth.token_manager import TokenManager
-from .auth.models import User
+from .auth.models import TokenPayload, User
 from .database.user_store import UserStore
 from .database.vector_store import MultiTenantVectorStore
 from .integrations.openrouter import OpenRouterClient, OpenRouterClientManager
@@ -245,10 +245,16 @@ async def delete_session(session_id: str) -> bool:
 # === Authentication Helper ===
 
 
-async def verify_bearer_token(authorization: Optional[str]) -> tuple[User, str]:
+async def verify_bearer_token(
+    authorization: Optional[str],
+    *,
+    include_token_payload: bool = False,
+) -> tuple[User, str] | tuple[User, str, TokenPayload]:
     """
     Verify Bearer token from Authorization header.
-    Returns (user, api_key) tuple.
+
+    Returns ``(user, api_key)`` by default. Callers that need to preserve the
+    verified credential class can request the token payload explicitly.
     Raises HTTPException on failure.
     """
     if not authorization:
@@ -282,6 +288,8 @@ async def verify_bearer_token(authorization: Optional[str]) -> tuple[User, str]:
         raise HTTPException(status_code=401, detail="Token has been revoked")
 
     api_key = token_manager.decrypt_api_key(user.openrouter_api_key_encrypted)
+    if include_token_payload:
+        return user, api_key, payload
     return user, api_key
 
 
@@ -656,7 +664,11 @@ async def refresh_token(token: str = Header(..., alias="Authorization")):
     if int(payload.token_version) != int(user.token_version):
         raise HTTPException(status_code=401, detail="Token has been revoked")
 
-    new_token = token_manager.generate_token(user)
+    new_token = (
+        token_manager.generate_memfab_service_token(user)
+        if user.user_id == token_manager.MEMFAB_SERVICE_USER_ID
+        else token_manager.generate_token(user)
+    )
     return {
         "success": True,
         "token": new_token,
@@ -680,7 +692,10 @@ async def rotate_api_key(
     authorization: Optional[str] = Header(None),
 ):
     """Rotate the user's encrypted provider key and invalidate old sessions."""
-    user, _ = await verify_bearer_token(authorization)
+    user, _api_key, token_payload = await verify_bearer_token(
+        authorization,
+        include_token_payload=True,
+    )
     try:
         body = await _read_request_body_limited(request, 1 * 1024 * 1024)
         rotation = RotateApiKeyRequest(**json.loads(body))
@@ -716,10 +731,19 @@ async def rotate_api_key(
     if not updated_user:
         raise HTTPException(status_code=404, detail="User not found")
     await _invalidate_user_sessions(user.user_id)
+    refreshed_token = (
+        token_manager.generate_memfab_service_token(updated_user)
+        if (
+            token_payload.user_id == token_manager.MEMFAB_SERVICE_USER_ID
+            or token_payload.service_principal
+            == token_manager.MEMFAB_SERVICE_PRINCIPAL
+        )
+        else token_manager.generate_token(updated_user)
+    )
     return {
         "success": True,
         "user_id": updated_user.user_id,
-        "token": token_manager.generate_token(updated_user),
+        "token": refreshed_token,
     }
 
 
