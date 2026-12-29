@@ -636,24 +636,24 @@ class MultiTenantVectorStore:
             return []
 
     async def get_entry(self, table_name: str, entry_id: str) -> MemoryEntry | None:
-        """Get a single entry by ID from a user's table."""
+        """Get a single entry by ID from a user's table.
+
+        Return ``None`` only when the exact identifier is absent. Let storage
+        errors propagate so callers cannot confuse a failed read with a miss.
+        """
         entry_id = str(entry_id or "").strip()
         if not entry_id:
             return None
         table = await asyncio.to_thread(self._get_table, table_name)
-        try:
-            if await asyncio.to_thread(table.count_rows) == 0:
-                return None
-            where = f"entry_id = '{self._escape_filter_value(entry_id)}'"
-            matches = await asyncio.to_thread(
-                lambda: table.search().where(where).limit(1).to_pandas()
-            )
-            if matches.empty:
-                return None
-            return self._row_to_entry(matches.iloc[0])
-        except Exception as e:
-            print(f"Get entry error: {e}")
+        if await asyncio.to_thread(table.count_rows) == 0:
             return None
+        where = f"entry_id = '{self._escape_filter_value(entry_id)}'"
+        matches = await asyncio.to_thread(
+            lambda: table.search().where(where).limit(1).to_pandas()
+        )
+        if matches.empty:
+            return None
+        return self._row_to_entry(matches.iloc[0])
 
     def _purge_expired_temporary_review_entries(
         self,
@@ -1005,14 +1005,6 @@ class MultiTenantVectorStore:
                 await asyncio.to_thread(
                     self._update_records, table_name, where, update_values
                 )
-                updated = await self.get_entry(table_name, entry_id)
-                if updated is not None:
-                    return {
-                        "found": True,
-                        "updated": True,
-                        "entry_id": entry_id,
-                        "method": "update",
-                    }
             except Exception:
                 return {
                     "found": True,
@@ -1020,11 +1012,54 @@ class MultiTenantVectorStore:
                     "entry_id": entry_id,
                     "error": "table_update_failed",
                 }
+
+            try:
+                verified = await asyncio.to_thread(
+                    lambda: table.search().where(where).limit(1).to_pandas()
+                )
+                if verified.empty:
+                    return {
+                        "found": True,
+                        "updated": False,
+                        "entry_id": entry_id,
+                        "error": "table_update_not_applied",
+                    }
+
+                verified_row = verified.iloc[0]
+                actual = self._row_to_record(verified_row, table_dim=table_dim)
+                for key, expected in update_values.items():
+                    if key == "vector":
+                        # Lance stores float32 vectors. Compare the persisted
+                        # representation rather than widened Python floats.
+                        stored = pa.array(
+                            self._list_or_empty(verified_row["vector"]),
+                            type=pa.float32(),
+                        )
+                        matches_requested = stored.equals(
+                            pa.array(expected, type=pa.float32())
+                        )
+                    else:
+                        matches_requested = actual[key] == expected
+                    if not matches_requested:
+                        return {
+                            "found": True,
+                            "updated": False,
+                            "entry_id": entry_id,
+                            "error": "table_update_verification_mismatch",
+                        }
+            except Exception:
+                return {
+                    "found": True,
+                    "updated": False,
+                    "entry_id": entry_id,
+                    "error": "table_update_verification_failed",
+                }
+
             return {
                 "found": True,
-                "updated": False,
+                "updated": True,
                 "entry_id": entry_id,
-                "error": "table_update_not_applied",
+                "method": "update",
             }
         except Exception as e:
             print(f"Update entry error: {e}")

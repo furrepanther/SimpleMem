@@ -241,7 +241,8 @@ def test_get_entry_pushes_exact_id_filter_to_lance() -> None:
 
 def test_update_entry_pushes_exact_id_filter_to_lance() -> None:
     class ExactIdQuery:
-        def __init__(self) -> None:
+        def __init__(self, table) -> None:
+            self.table = table
             self.where_clause: str | None = None
             self.limit_value: int | None = None
 
@@ -254,40 +255,38 @@ def test_update_entry_pushes_exact_id_filter_to_lance() -> None:
             return self
 
         def to_pandas(self):
-            return pd.DataFrame(
-                [
-                    {
-                        "entry_id": "exact'id",
-                        "lossless_restatement": "exact record",
-                        "keywords": ["exact"],
-                        "timestamp": "",
-                        "location": "",
-                        "persons": [],
-                        "entities": [],
-                        "topic": "before",
-                        "vector": [1.0, 0.0],
-                        "created_at": "2026-11-07T00:00:00Z",
-                        "metadata_json": "",
-                        "retention_purge_after_utc": "",
-                    }
-                ]
-            )
+            return pd.DataFrame([dict(self.table.row)])
 
     class ExactIdTable:
         def __init__(self) -> None:
             self.queries: list[ExactIdQuery] = []
             self.updated: list[tuple[str, dict]] = []
+            self.row = {
+                "entry_id": "exact'id",
+                "lossless_restatement": "exact record",
+                "keywords": ["exact"],
+                "timestamp": "",
+                "location": "",
+                "persons": [],
+                "entities": [],
+                "topic": "before",
+                "vector": [1.0, 0.0],
+                "created_at": "2026-11-07T00:00:00Z",
+                "metadata_json": "",
+                "retention_purge_after_utc": "",
+            }
 
         def count_rows(self) -> int:
             return 100_000
 
         def search(self):
-            query = ExactIdQuery()
+            query = ExactIdQuery(self)
             self.queries.append(query)
             return query
 
         def update(self, *, where: str, values: dict) -> None:
             self.updated.append((where, values))
+            self.row.update(values)
 
         def to_pandas(self):
             raise AssertionError(

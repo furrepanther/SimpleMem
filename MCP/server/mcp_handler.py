@@ -67,6 +67,10 @@ DURABLE_WORKER_SHUTDOWN_WAIT_S = 5.0
 class MemoryBackendUnavailable(RuntimeError):
     """Configured shared retrieval is incomplete; callers must retry."""
 
+    def __init__(self, reason: str, *, details: dict[str, Any] | None = None):
+        super().__init__(reason)
+        self.details = dict(details or {})
+
 
 class MCPHandler:
     """Handles MCP protocol messages for a specific user session."""
@@ -649,6 +653,13 @@ class MCPHandler:
         """Renew a job lease while a remote/model-backed write is running."""
         job_id = str(job["job_id"])
         lease_owner = str(job.get("lease_owner", ""))
+        # Jobs are leased as a batch but executed sequentially. A slow earlier
+        # job can let a later batch member expire and be reclaimed. Reconfirm
+        # ownership before starting any inference or storage side effect.
+        if not store.renew_lease(
+            job_id=job_id, lease_owner=lease_owner, lease_seconds=lease_seconds
+        ):
+            raise RuntimeError("durable_job_lease_lost_before_execution")
         stop = asyncio.Event()
         lease_lost = asyncio.Event()
 
@@ -760,7 +771,7 @@ class MCPHandler:
                 "entry_id": entry_id,
             }
         timeout_s = (
-            float(getattr(self.settings, "memory_retrieve_backend_timeout_ms", 3000))
+            float(getattr(self.settings, "memory_mutation_backend_timeout_ms", 3000))
             / 1000.0
         )
         client = await self._get_fastpath_client(timeout_s)
@@ -769,7 +780,9 @@ class MCPHandler:
             "user_id": self.user.user_id,
             **payload,
         }
-        response = await client.post(f"{base_url}/memory/{action}", json=body)
+        response = await client.post(
+            f"{base_url}/memory/{action}", json=body, timeout=timeout_s
+        )
         response.raise_for_status()
         out = response.json()
         if isinstance(out, dict):
@@ -900,6 +913,7 @@ class MCPHandler:
                     "user_id": self.user.user_id,
                     "force_exact": force_exact,
                 },
+                timeout=timeout_s,
             )
             response.raise_for_status()
             payload = response.json()
@@ -914,6 +928,9 @@ class MCPHandler:
                 error = "semantic_refresh_pending"
             logging.getLogger(__name__).warning("fastpath_unavailable: HTTP %s", exc.response.status_code)
             raise MemoryBackendUnavailable(error) from exc
+        except httpx.TimeoutException as exc:
+            logging.getLogger(__name__).warning("fastpath_timeout")
+            raise MemoryBackendUnavailable("memory_backend_timeout") from exc
         except (httpx.HTTPError, ValueError, TypeError) as exc:
             logging.getLogger(__name__).warning("fastpath_unavailable: %s", type(exc).__name__)
             raise MemoryBackendUnavailable("memory_backend_unavailable") from exc
@@ -1852,11 +1869,20 @@ class MCPHandler:
         try:
             result = await handler(arguments)
         except MemoryBackendUnavailable as exc:
+            payload = {
+                "error": str(exc),
+                "retryable": True,
+                "gated": True,
+            }
+            payload.update(exc.details)
+            payload["error"] = str(exc)
+            payload["retryable"] = True
+            payload["gated"] = True
             return {
                 "isError": True,
                 "content": [{
                     "type": "text",
-                    "text": json.dumps({"error": str(exc), "retryable": True, "gated": True}),
+                    "text": json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                 }],
             }
         return {
@@ -2234,16 +2260,74 @@ class MCPHandler:
             await self._enter_read_gate()
             gate_entered = True
             if force_exact:
-                result = await self._memory_retrieve_exact(
-                    query=query,
-                    top_k=top_k,
-                )
+                try:
+                    result = await self._memory_retrieve_exact(
+                        query=query,
+                        top_k=top_k,
+                    )
+                except MemoryBackendUnavailable as exc:
+                    details = {
+                        "retrieval_status": "degraded",
+                        "shared_memory_status": "unavailable",
+                        "shared_memory_error": str(exc),
+                        "results": [],
+                        "total": 0,
+                    }
+                    raise MemoryBackendUnavailable(
+                        str(exc), details=details
+                    ) from exc
             else:
-                fastpath = await self._memory_retrieve_fastpath(
-                    query=query,
-                    top_k=top_k,
-                    force_exact=False,
-                )
+                try:
+                    fastpath = await self._memory_retrieve_fastpath(
+                        query=query,
+                        top_k=top_k,
+                        force_exact=False,
+                    )
+                except MemoryBackendUnavailable as exc:
+                    try:
+                        retriever = self._get_retriever()
+                        entries = await retriever.retrieve(
+                            query=query,
+                            enable_reflection=False,
+                            enable_planning=False,
+                            top_k=top_k,
+                        )
+                    except Exception as local_exc:
+                        logging.getLogger(__name__).warning(
+                            "local_partial_retrieval_unavailable: %s",
+                            type(local_exc).__name__,
+                        )
+                        details = {
+                            "retrieval_status": "degraded",
+                            "shared_memory_status": "unavailable",
+                            "shared_memory_error": str(exc),
+                            "local_memory_status": "unavailable",
+                            "results": [],
+                            "total": 0,
+                        }
+                        raise MemoryBackendUnavailable(
+                            str(exc), details=details
+                        ) from local_exc
+                    partial = self._merge_retrieval_results(
+                        query=query,
+                        local_entries=entries[:top_k],
+                        fastpath=None,
+                        top_k=top_k,
+                    )
+                    details = {
+                        **partial,
+                        "retrieval_status": (
+                            "partial" if partial["results"] else "degraded"
+                        ),
+                        "shared_memory_status": "unavailable",
+                        "shared_memory_error": str(exc),
+                        "local_memory_status": "ready" if partial["results"] else "empty",
+                    }
+                    if partial["results"]:
+                        details["partial_source"] = "simplemem_local"
+                    raise MemoryBackendUnavailable(
+                        str(exc), details=details
+                    ) from exc
                 # 8001 is a useful shared fast path, but it can lag a newly
                 # committed local durable record.  Never let nonempty backend
                 # results hide the local Lance search that owns this MCP write.

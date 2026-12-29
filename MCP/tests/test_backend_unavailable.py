@@ -73,7 +73,15 @@ def test_backend_failure_is_retryable_tool_error_never_cached_as_empty(case, for
                 assert result["isError"] is True
                 payload = json.loads(result["content"][0]["text"])
                 expected = "semantic_refresh_pending" if case in {"pending503", "pending200"} else "memory_backend_unavailable"
-                assert payload == {"error": expected, "retryable": True, "gated": True}
+                assert payload["error"] == expected
+                assert payload["retryable"] is True
+                assert payload["gated"] is True
+                assert payload["retrieval_status"] == "degraded"
+                assert payload["shared_memory_status"] == "unavailable"
+                assert payload["shared_memory_error"] == expected
+                assert payload["results"] == []
+                if not force_exact:
+                    assert payload["local_memory_status"] == "empty"
                 assert not MCPHandler._retrieve_cache and not MCPHandler._retrieve_negative_cache
                 assert not MCPHandler._retrieve_inflight
             assert len(calls) == 2
@@ -85,12 +93,19 @@ def test_backend_failure_is_retryable_tool_error_never_cached_as_empty(case, for
     asyncio.run(run())
 
 
-def test_backend_outage_cannot_turn_local_semantic_partial_result_into_success():
+def test_backend_outage_returns_local_partial_without_claiming_success():
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: backend_response("pending503", r))) as client:
             handler = make_handler(client, MemoryEntry(entry_id="local", lossless_restatement="local only fact"))
             result = await handler._handle_tools_call({"name": "memory_retrieve", "arguments": {"query": "local fact"}})
-            assert result["isError"] and "local only fact" not in json.dumps(result)
+            assert result["isError"] is True
+            payload = json.loads(result["content"][0]["text"])
+            assert payload["retryable"] is True
+            assert payload["retrieval_status"] == "partial"
+            assert payload["partial_source"] == "simplemem_local"
+            assert payload["shared_memory_status"] == "unavailable"
+            assert payload["results"][0]["entry_id"] == "local"
+            assert payload["results"][0]["content"] == "local only fact"
             assert not MCPHandler._retrieve_cache and not MCPHandler._retrieve_negative_cache
     asyncio.run(run())
 
@@ -138,6 +153,7 @@ def test_coalesced_callers_all_receive_pending_and_recover_without_empty_cache()
             results = await asyncio.gather(*tasks)
             assert len(calls) == 1
             assert all(r.get("isError") and json.loads(r["content"][0]["text"])["retryable"] for r in results)
+            assert all(json.loads(r["content"][0]["text"])["retrieval_status"] == "degraded" for r in results)
             assert not MCPHandler._retrieve_cache and not MCPHandler._retrieve_negative_cache
             assert not MCPHandler._retrieve_inflight
     asyncio.run(run())
@@ -157,7 +173,9 @@ def test_actual_jsonrpc_pending_and_recovery_leave_no_unhandled_owner_future():
                 request = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "memory_retrieve", "arguments": {"query": "actual wire error and recovery"}}}
                 pending = json.loads(await handler.handle_message(json.dumps(request)))
                 assert pending["result"]["isError"]
-                assert json.loads(pending["result"]["content"][0]["text"])["retryable"]
+                pending_payload = json.loads(pending["result"]["content"][0]["text"])
+                assert pending_payload["retryable"]
+                assert pending_payload["retrieval_status"] == "degraded"
                 state[0] = "healthy_empty"
                 request["id"] = 2
                 recovered = json.loads(await handler.handle_message(json.dumps(request)))

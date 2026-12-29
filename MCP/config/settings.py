@@ -237,6 +237,14 @@ class Settings:
             )
         )
     )
+    memory_mutation_backend_timeout_ms: int = field(
+        default_factory=lambda: int(
+            os.getenv(
+                "ANTIGRAVITY_SIMPLEMEM_MEMORY_MUTATION_BACKEND_TIMEOUT_MS",
+                "3000",
+            )
+        )
+    )
     memory_retrieve_backend_global_only: bool = field(
         default_factory=lambda: (
             os.getenv(
@@ -558,6 +566,9 @@ class Settings:
         self.rerank_document_max_chars = max(256, int(self.rerank_document_max_chars))
         self.memory_retrieve_backend_timeout_ms = max(
             100, int(self.memory_retrieve_backend_timeout_ms)
+        )
+        self.memory_mutation_backend_timeout_ms = max(
+            100, int(self.memory_mutation_backend_timeout_ms)
         )
 
 

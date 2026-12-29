@@ -739,6 +739,51 @@ def test_mcp_per_user_stats_are_bounded() -> None:
         MCPHandler._write_stats_by_user = original
 
 
+def test_worker_does_not_execute_reclaimed_batch_job(tmp_path, monkeypatch) -> None:
+    """A stale batch claim must be fenced before inference or Lance writes."""
+    store = DurableJobStore(str(tmp_path / "reclaimed-batch.db"))
+    accepted = store.enqueue_or_get(
+        user_id="fixture-user",
+        kind="memory_store",
+        idempotency_key="slow-batch-member",
+        payload={"content": "fixture"},
+        max_inflight_writes=10,
+    )
+    stale_job = store.claim_batch(
+        worker_id="original-owner", batch_size=1, lease_seconds=10
+    )[0]
+    with sqlite3.connect(store.db_path) as conn:
+        conn.execute(
+            "UPDATE durable_jobs SET lease_expires_at_utc = ? WHERE job_id = ?",
+            ("2000-01-01T00:00:00+00:00", accepted["job_id"]),
+        )
+    assert store.recover_expired_leases() == 1
+    replacement = store.claim_batch(
+        worker_id="replacement-owner", batch_size=1, lease_seconds=10
+    )[0]
+    assert replacement["job_id"] == stale_job["job_id"]
+
+    executed = False
+
+    async def execute_fixture(cls, job):
+        nonlocal executed
+        executed = True
+        return {"unexpected": True}
+
+    monkeypatch.setattr(MCPHandler, "_execute_durable_job", classmethod(execute_fixture))
+    try:
+        with pytest.raises(RuntimeError, match="durable_job_lease_lost_before_execution"):
+            asyncio.run(
+                MCPHandler._execute_durable_job_with_lease(
+                    store=store, job=stale_job, lease_seconds=10
+                )
+            )
+        assert executed is False
+        assert store.get_job(job_id=stale_job["job_id"])["lease_owner"] == "replacement-owner"
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     ("message", "error_code"),
     [
