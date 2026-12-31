@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -311,6 +312,35 @@ def test_lancedb_backend_preserves_semantic_and_keyword_score_order(lancedb_stor
     )
     assert [result.entry_id for result in keyword_results] == ["apollo"]
     assert keyword_results[0].score is not None
+
+
+def test_table_name_discovery_uses_list_tables_api():
+    class ModernDatabase:
+        def list_tables(self):
+            return SimpleNamespace(tables=["entries"])
+
+        def table_names(self):
+            raise AssertionError("deprecated API should not be called")
+
+    assert LanceDBVectorStoreBackend._database_table_names(ModernDatabase()) == {
+        "entries"
+    }
+
+
+def test_table_name_discovery_keeps_legacy_client_compatibility():
+    class LegacyDatabase:
+        def table_names(self):
+            return ["entries"]
+
+    assert LanceDBVectorStoreBackend._database_table_names(LegacyDatabase()) == {
+        "entries"
+    }
+
+
+def test_memory_entry_schema_example_is_preserved():
+    assert MemoryEntry.model_json_schema()["example"]["entry_id"] == (
+        "550e8400-e29b-41d4-a716-446655440000"
+    )
 
 
 def test_custom_backend_owns_all_three_retrieval_paths(custom_store):

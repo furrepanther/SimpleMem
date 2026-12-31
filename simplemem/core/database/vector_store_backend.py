@@ -139,12 +139,29 @@ class LanceDBVectorStoreBackend:
             ]
         )
 
-        if self.table_name not in self.db.table_names():
+        if self.table_name not in self._database_table_names(self.db):
             self.table = self.db.create_table(self.table_name, schema=schema)
             print(f"Created new table: {self.table_name}")
         else:
             self.table = self.db.open_table(self.table_name)
             print(f"Opened existing table: {self.table_name}")
+
+    @staticmethod
+    def _database_table_names(database: Any) -> set[str]:
+        """List tables without using LanceDB's deprecated current API."""
+        list_tables = getattr(database, "list_tables", None)
+        if callable(list_tables):
+            result = list_tables()
+            names = getattr(result, "tables", result)
+            if isinstance(names, (list, tuple, set)):
+                return set(names)
+            raise TypeError("LanceDB list_tables() returned an unsupported result")
+
+        # LanceDB versions before list_tables() expose table_names().
+        legacy_table_names = getattr(database, "table_names", None)
+        if callable(legacy_table_names):
+            return set(legacy_table_names())
+        raise TypeError("LanceDB client does not expose table listing")
 
     def _init_fts_index(self) -> None:
         if self._fts_initialized:

@@ -6,7 +6,7 @@ Each MemoryEntry represents a compact, context-independent memory unit
 with multi-view indexing (Semantic, Lexical, Symbolic layers)
 """
 from typing import List, Optional
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import uuid
 
 
@@ -52,8 +52,8 @@ class MemoryEntry(BaseModel):
         description="Topic phrase summarized by LLM"
     )
 
-    class Config:
-        json_schema_extra = {
+    model_config = ConfigDict(
+        json_schema_extra={
             "example": {
                 "entry_id": "550e8400-e29b-41d4-a716-446655440000",
                 "lossless_restatement": "Alice discussed the marketing strategy for new product XYZ with Bob at Starbucks in Shanghai on November 15, 2025 at 14:30.",
@@ -65,6 +65,7 @@ class MemoryEntry(BaseModel):
                 "topic": "Product marketing strategy discussion"
             }
         }
+    )
 
 
 class Dialogue(BaseModel):

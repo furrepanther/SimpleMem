@@ -21,6 +21,12 @@ def _claim_abandoned_fixture(store, **kwargs):
         return jobs
 
 
+def _close_process_pipes(proc):
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None and not stream.closed:
+            stream.close()
+
+
 def test_same_job_excludes_independent_descriptions_and_other_jobs_coexist(tmp_path):
     path, first = _queue(tmp_path)
     second = sqlite3.connect(path, isolation_level=None)
@@ -70,6 +76,7 @@ with locks.try_job('job-a') as acquired:
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
             proc.wait()
+        _close_process_pipes(proc)
         connection.close()
 
 
@@ -142,6 +149,7 @@ def test_child_exec_does_not_inherit_job_lock(tmp_path):
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
             proc.wait()
+            _close_process_pipes(proc)
         connection.close()
 
 
@@ -205,6 +213,7 @@ connection.close()
                 if proc.stdin and not proc.stdin.closed:
                     proc.stdin.close()
                 proc.wait()
+            _close_process_pipes(proc)
 
 
 def test_refuses_shared_or_hardlinked_lock_file(tmp_path):
@@ -369,6 +378,7 @@ with store.claim_locked_batch(worker_id='child-owner', batch_size=1, lease_secon
             if proc.stdin and not proc.stdin.closed:
                 proc.stdin.close()
             proc.wait()
+        _close_process_pipes(proc)
         recovery.close()
 
 
