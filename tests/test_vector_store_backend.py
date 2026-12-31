@@ -1,4 +1,5 @@
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -341,6 +342,22 @@ def test_memory_entry_schema_example_is_preserved():
     assert MemoryEntry.model_json_schema()["example"]["entry_id"] == (
         "550e8400-e29b-41d4-a716-446655440000"
     )
+
+
+def test_runtime_and_package_requirements_declare_lancedb_fts_dependencies():
+    root = Path(__file__).resolve().parents[1]
+    runtime = set((root / "MCP" / "requirements.txt").read_text().splitlines())
+    setup = (root / "setup.py").read_text()
+
+    assert {
+        "tantivy==0.27.0",
+        "pylance==0.39.0",
+        "dateparser==1.2.2",
+        "tzlocal==5.3.1",
+    } <= runtime
+    assert '"tantivy>=0.27.0"' in setup
+    assert '"pylance>=0.39.0"' in setup
+    assert '"tzlocal>=5.3.1"' in setup
 
 
 def test_custom_backend_owns_all_three_retrieval_paths(custom_store):
