@@ -24,7 +24,7 @@ import secrets
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -361,24 +361,21 @@ async def lifespan(app: FastAPI):
     # Start session cleanup task
     cleanup_task = asyncio.create_task(session_cleanup_task())
 
-    yield
-
-    cleanup_task.cancel()
     try:
-        await cleanup_task
-    except asyncio.CancelledError:
-        pass
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
 
-    if _default_executor is not None:
-        _default_executor.shutdown(wait=False, cancel_futures=True)
-        _default_executor = None
-
-    # Cancel and observe the whole worker group together.  Waiting five
-    # seconds per task made a configured twelve-worker pool consume a full
-    # minute after the already-bounded MCP stream drain.
-    await MCPHandler.stop_background_workers()
-
-    print("SimpleMem MCP Server stopped")
+        # Do not cancel accepted jobs or their storage threads on elapsed time.
+        await MCPHandler.stop_background_workers()
+        if _default_executor is not None:
+            _default_executor.shutdown(wait=True, cancel_futures=False)
+            _default_executor = None
+        print("SimpleMem MCP Server stopped")
 
 
 # === Rate Limiter ===
@@ -753,6 +750,7 @@ async def rotate_api_key(
 @app.get("/api/health")
 async def health_check():
     checks: dict[str, bool] = {"healthy": True, "status": True}
+    queue_health: dict[str, Any] = {}
     try:
         user_store.count_users()
         checks["users_db"] = True
@@ -769,23 +767,33 @@ async def health_check():
         checks["healthy"] = False
     try:
         store = MCPHandler._durable_store
-        if store is not None:
-            store.queue_counts()
-            checks["queue_db"] = True
+        if store is None:
+            raise RuntimeError("durable queue is unavailable")
+        queue_health = store.queue_counts()
+        checks["queue_db"] = True
     except Exception:
         logger.exception("health_check_component_failed component=queue_db")
         checks["queue_db"] = False
         checks["healthy"] = False
+    queue_state = (
+        "unavailable" if not checks.get("queue_db")
+        else "attention_required" if queue_health.get("quarantined", 0)
+        else "ok"
+    )
     if not checks["healthy"]:
         return {
             "status": "degraded",
             "checks": checks,
+            "queue": queue_health,
+            "queue_state": queue_state,
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "version": "1.0.0",
         }
     return {
         "status": "healthy",
         "checks": checks,
+        "queue": queue_health,
+        "queue_state": queue_state,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": "1.0.0",
     }

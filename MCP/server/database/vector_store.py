@@ -5,18 +5,39 @@ Uses LanceDB for vector storage with per-user table isolation
 
 import os
 import asyncio
+import contextvars
 import hashlib
 import hmac
 import json
 import re
 import threading
-from typing import List, Optional, Dict, Any
+from functools import partial
+from typing import List, Optional, Dict, Any, Callable
 from datetime import datetime, timezone
 
 import lancedb
 import pyarrow as pa
 
 from ..auth.models import MemoryEntry
+
+
+async def _to_thread_preserving_mutation(function, *args, **kwargs):
+    """Do not release a caller's job lock while a mutation thread still runs."""
+    context = contextvars.copy_context()
+    call = partial(function, *args, **kwargs)
+    future = asyncio.get_running_loop().run_in_executor(None, context.run, call)
+    cancelled = False
+    while True:
+        try:
+            result = await asyncio.shield(future)
+            break
+        except asyncio.CancelledError:
+            if future.cancelled():
+                raise RuntimeError("mutation completion could not be observed")
+            cancelled = True
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
 
 
 # LanceDB schema for memory entries
@@ -67,6 +88,18 @@ class MultiTenantVectorStore:
         # physical writes for one table must converge through this lock.
         self._table_write_locks: Dict[str, threading.RLock] = {}
         self._table_write_locks_guard = threading.Lock()
+        self._pending_replay_checker: Optional[Callable[[str, str], bool]] = None
+
+    def set_pending_replay_checker(self, checker: Callable[[str, str], bool]) -> None:
+        if not callable(checker):
+            raise ValueError("pending replay checker must be callable")
+        self._pending_replay_checker = checker
+        self._pending_replay_checker: Optional[Callable[[str, str], bool]] = None
+
+    def set_pending_replay_checker(self, checker: Callable[[str, str], bool]) -> None:
+        if not callable(checker):
+            raise ValueError("pending replay checker must be callable")
+        self._pending_replay_checker = checker
 
     def _table_write_lock(self, table_name: str) -> threading.RLock:
         with self._table_write_locks_guard:
@@ -413,7 +446,7 @@ class MultiTenantVectorStore:
         if not entries:
             return 0
 
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
         table_dim = self._get_table_dimension(table_name, table)
         created_at = datetime.now(timezone.utc).isoformat()
 
@@ -442,7 +475,7 @@ class MultiTenantVectorStore:
 
         # A durable worker may finish embedding concurrently with another
         # worker.  Serialize the manifest-changing append, not the GPU work.
-        await asyncio.to_thread(self._append_records, table_name, records)
+        await _to_thread_preserving_mutation(self._append_records, table_name, records)
         return len(records)
 
     async def semantic_search(
@@ -462,7 +495,7 @@ class MultiTenantVectorStore:
         Returns:
             List of matching MemoryEntry objects
         """
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
         table_dim = self._get_table_dimension(table_name, table)
 
         try:
@@ -497,7 +530,7 @@ class MultiTenantVectorStore:
         Returns:
             List of matching MemoryEntry objects
         """
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
 
         try:
             if await asyncio.to_thread(table.count_rows) == 0:
@@ -560,7 +593,7 @@ class MultiTenantVectorStore:
         Returns:
             List of matching MemoryEntry objects
         """
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
 
         try:
             if await asyncio.to_thread(table.count_rows) == 0:
@@ -622,7 +655,7 @@ class MultiTenantVectorStore:
 
     async def get_all_entries(self, table_name: str) -> List[MemoryEntry]:
         """Get all entries from a user's table"""
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
 
         try:
             if await asyncio.to_thread(table.count_rows) == 0:
@@ -644,7 +677,7 @@ class MultiTenantVectorStore:
         entry_id = str(entry_id or "").strip()
         if not entry_id:
             return None
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
         if await asyncio.to_thread(table.count_rows) == 0:
             return None
         where = f"entry_id = '{self._escape_filter_value(entry_id)}'"
@@ -824,7 +857,7 @@ class MultiTenantVectorStore:
         """Run a bounded exact-ID cleanup without materializing the full table."""
         if now_utc is None:
             now_utc = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-        return await asyncio.to_thread(
+        return await _to_thread_preserving_mutation(
             self._purge_expired_temporary_review_entries,
             table_name,
             now_utc=now_utc,
@@ -881,6 +914,40 @@ class MultiTenantVectorStore:
                     "actual_content_sha256": current_content_sha256,
                 }
 
+            checker = self._pending_replay_checker
+            if checker is None:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "retryable": True,
+                    "error": "durable_replay_guard_unavailable",
+                }
+            try:
+                pending_replay = checker(table_name, entry_id)
+            except Exception as exc:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "retryable": True,
+                    "error": f"durable_replay_guard_failed:{type(exc).__name__}",
+                }
+            if pending_replay:
+                return {
+                    "found": True,
+                    "deleted": False,
+                    "entry_id": entry_id,
+                    "verified": False,
+                    "atomic": True,
+                    "retryable": True,
+                    "error": "durable_write_not_final",
+                }
+
             try:
                 table.delete(where)
                 remaining = table.search().where(where).limit(1).to_pandas()
@@ -933,7 +1000,7 @@ class MultiTenantVectorStore:
                 "error": "expected_content_sha256_required",
             }
         try:
-            return await asyncio.to_thread(
+            return await _to_thread_preserving_mutation(
                 self._delete_entry_if_content_matches,
                 table_name,
                 entry_id,
@@ -973,7 +1040,7 @@ class MultiTenantVectorStore:
         if not updates and embedding is None:
             return {"found": False, "updated": False, "error": "updates_required"}
 
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
         try:
             if await asyncio.to_thread(table.count_rows) == 0:
                 return {"found": False, "updated": False, "entry_id": entry_id}
@@ -1002,7 +1069,7 @@ class MultiTenantVectorStore:
             if embedding is not None:
                 update_values["vector"] = record["vector"]
             try:
-                await asyncio.to_thread(
+                await _to_thread_preserving_mutation(
                     self._update_records, table_name, where, update_values
                 )
             except Exception:
@@ -1072,7 +1139,7 @@ class MultiTenantVectorStore:
 
     async def count_entries(self, table_name: str) -> int:
         """Count entries in a user's table"""
-        table = await asyncio.to_thread(self._get_table, table_name)
+        table = await _to_thread_preserving_mutation(self._get_table, table_name)
         try:
             return int(await asyncio.to_thread(table.count_rows))
         except Exception:

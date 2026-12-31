@@ -274,10 +274,17 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
     class Queue:
         def __init__(self) -> None:
             self.payload: dict | None = None
+            self.registered_entries: list[str] = []
 
         def enqueue_or_get(self, **kwargs):
             self.payload = kwargs["payload"]
             return {"accepted": True, "status": "queued", "job_id": "job-metadata"}
+
+        def record_job_entries(self, *, job_id, lease_owner, table_name, entry_ids):
+            assert job_id == "job-metadata"
+            assert lease_owner == "owner-metadata"
+            assert table_name.startswith("mem_durable_metadata_")
+            self.registered_entries.extend(entry_ids)
 
     class Client:
         async def create_bounded_semantic_embedding(self, _content: str):
@@ -307,6 +314,8 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
     )
     queue = Queue()
     old_store = MCPHandler._durable_store
+    old_ready = MCPHandler._durable_runtime_ready
+    old_service_lock_guard = MCPHandler._service_lock_guard
     old_runtime = (
         MCPHandler._shared_settings,
         MCPHandler._shared_vector_store,
@@ -318,6 +327,8 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
     metadata = _temporary_metadata("2030-01-01T00:00:00Z", source_tool="review")
     try:
         MCPHandler._durable_store = queue
+        MCPHandler._durable_runtime_ready = True
+        MCPHandler._service_lock_guard = object()
         queued = asyncio.run(
             handler._enqueue_durable(
                 kind="memory_store",
@@ -341,6 +352,7 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
             MCPHandler._execute_durable_job(
                 {
                     "job_id": "job-metadata",
+                    "lease_owner": "owner-metadata",
                     "kind": "memory_store",
                     "payload": queue.payload,
                 }
@@ -348,6 +360,8 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
         )
     finally:
         MCPHandler._durable_store = old_store
+        MCPHandler._durable_runtime_ready = old_ready
+        MCPHandler._service_lock_guard = old_service_lock_guard
         (
             MCPHandler._shared_settings,
             MCPHandler._shared_vector_store,
@@ -359,6 +373,7 @@ def test_durable_enqueue_and_worker_preserve_metadata_end_to_end() -> None:
     assert result["entries_created"] == 1
     assert vector_store.entry is not None
     assert vector_store.entry.metadata == metadata
+    assert queue.registered_entries == [vector_store.entry.entry_id]
 
 
 def test_local_exact_result_exposes_persisted_metadata() -> None:

@@ -11,6 +11,7 @@ import hashlib
 import json
 import logging
 import re
+import threading
 import time
 import uuid
 from collections import deque
@@ -24,7 +25,7 @@ from .auth.models import User, MemoryEntry
 from .core.answer_generator import AnswerGenerator
 from .core.memory_builder import MemoryBuilder
 from .core.retriever import Retriever
-from .database.durable_job_store import DurableJobStore
+from .database.durable_job_store import CheckpointIntegrityError, DurableJobStore
 from .database.vector_store import MultiTenantVectorStore
 
 # Type alias for client manager (OpenRouter-compatible client manager)
@@ -58,10 +59,6 @@ class JsonRpcResponse:
 MCP_VERSION = "2025-03-26"
 SERVER_NAME = "simplemem"
 SERVER_VERSION = "1.0.0"
-# A deliberate maintenance shutdown must not multiply its cleanup latency by
-# the configured worker count.  The owner cancels the entire worker group, then
-# observes that group for this bounded interval; it never replaces a process.
-DURABLE_WORKER_SHUTDOWN_WAIT_S = 5.0
 
 
 class MemoryBackendUnavailable(RuntimeError):
@@ -70,6 +67,10 @@ class MemoryBackendUnavailable(RuntimeError):
     def __init__(self, reason: str, *, details: dict[str, Any] | None = None):
         super().__init__(reason)
         self.details = dict(details or {})
+
+
+class DurableRuntimeUnavailable(RuntimeError):
+    """The durable service is draining or has not started; callers must retry."""
 
 
 class MCPHandler:
@@ -81,6 +82,12 @@ class MCPHandler:
     _read_rejects: int = 0
 
     _durable_store: Optional[DurableJobStore] = None
+    _service_lock_guard: Optional[Any] = None
+    _durable_initialization_lock = threading.Lock()
+    _durable_runtime_ready = False
+    _runtime_event_loop: Optional[asyncio.AbstractEventLoop] = None
+    _runtime_drained: Optional[asyncio.Event] = None
+    _active_runtime_requests = 0
     _shared_settings: Optional[Any] = None
     _shared_vector_store: Optional[MultiTenantVectorStore] = None
     _shared_client_manager: Optional[ClientManager] = None
@@ -205,20 +212,45 @@ class MCPHandler:
         self._retriever: Optional[Retriever] = None
         self._answer_generator: Optional[AnswerGenerator] = None
 
-        # Ensure class-level shared runtime is initialized once.
-        if MCPHandler._shared_vector_store is None:
-            MCPHandler._shared_vector_store = vector_store
-        if MCPHandler._shared_client_manager is None:
-            MCPHandler._shared_client_manager = client_manager
-        if MCPHandler._shared_settings is None:
-            MCPHandler._shared_settings = settings
-        if MCPHandler._durable_store is None:
-            MCPHandler._durable_store = DurableJobStore(settings.durable_queue_db_path)
-            MCPHandler._lease_recoveries += (
-                MCPHandler._durable_store.recover_expired_leases(
+        # The HTTP lifespan owns startup and shutdown. Never expose a handler
+        # while startup is incomplete or releasing its service lock.
+        with MCPHandler._durable_initialization_lock:
+            if not MCPHandler._durable_runtime_ready or MCPHandler._service_lock_guard is None:
+                raise RuntimeError("simplemem_durable_runtime_not_ready")
+            if isinstance(vector_store, MultiTenantVectorStore):
+                vector_store.set_pending_replay_checker(MCPHandler._durable_store.has_pending_entry)
+
+    @classmethod
+    def _initialize_durable_runtime(cls, settings: Any) -> bool:
+        """Own the service lock before migration, recovery, or serving requests."""
+        with cls._durable_initialization_lock:
+            if cls._service_lock_guard is not None:
+                if not cls._durable_runtime_ready:
+                    raise RuntimeError("simplemem_durable_runtime_not_ready")
+                return False
+            created_store = cls._durable_store is None
+            store = cls._durable_store or DurableJobStore(settings.durable_queue_db_path)
+            guard = store.execution_locks.try_service()
+            entered = False
+            try:
+                acquired = guard.__enter__()
+                entered = True
+                if not acquired:
+                    raise RuntimeError("simplemem_service_already_running_for_queue")
+                store._backfill_replayable_entries()
+                recovered = store.recover_expired_leases(
                     max_retries=max(1, int(settings.memory_write_max_retries))
                 )
-            )
+            except BaseException:
+                if entered:
+                    guard.__exit__(None, None, None)
+                if created_store:
+                    store.close()
+                raise
+            cls._durable_store = store
+            cls._service_lock_guard = guard
+            cls._lease_recoveries += recovered
+            return True
 
     @classmethod
     async def start_background_workers(
@@ -240,69 +272,112 @@ class MCPHandler:
                 cls._shared_user_store = user_store
             if token_manager is not None:
                 cls._shared_token_manager = token_manager
-            if cls._durable_store is None:
-                cls._durable_store = DurableJobStore(settings.durable_queue_db_path)
-            cls._lease_recoveries += cls._durable_store.recover_expired_leases(
-                max_retries=max(1, int(settings.memory_write_max_retries))
-            )
-            if cls._worker_shutdown is None:
-                cls._worker_shutdown = asyncio.Event()
-            cls._worker_shutdown.clear()
-            if cls._retention_task is None:
-                cls._retention_task = asyncio.create_task(
-                    cls._durable_retention_loop(),
-                    name="simplemem-durable-retention",
-                )
-            target = max(1, int(settings.memory_write_workers))
-            while len(cls._worker_tasks) < target:
-                idx = len(cls._worker_tasks) + 1
-                task = asyncio.create_task(
-                    cls._durable_worker_loop(idx),
-                    name=f"simplemem-durable-worker-{idx}",
-                )
-                cls._worker_tasks.append(task)
+            acquired_here = cls._initialize_durable_runtime(settings)
+            new_workers: list[asyncio.Task] = []
+            new_retention: Optional[asyncio.Task] = None
+
+            def create_task(coroutine: Any, *, name: str) -> asyncio.Task:
+                try:
+                    return asyncio.create_task(coroutine, name=name)
+                except BaseException:
+                    coroutine.close()
+                    raise
+
+            try:
+                with cls._durable_initialization_lock:
+                    loop = asyncio.get_running_loop()
+                    if cls._runtime_event_loop is None:
+                        cls._runtime_event_loop = loop
+                        cls._runtime_drained = asyncio.Event()
+                        cls._runtime_drained.set()
+                    elif cls._runtime_event_loop is not loop:
+                        raise RuntimeError("simplemem_runtime_event_loop_mismatch")
+                if isinstance(vector_store, MultiTenantVectorStore):
+                    vector_store.set_pending_replay_checker(cls._durable_store.has_pending_entry)
+                if cls._worker_shutdown is None:
+                    cls._worker_shutdown = asyncio.Event()
+                cls._worker_shutdown.clear()
+                if cls._retention_task is None:
+                    new_retention = create_task(
+                        cls._durable_retention_loop(),
+                        name="simplemem-durable-retention",
+                    )
+                    cls._retention_task = new_retention
+                target = max(1, int(settings.memory_write_workers))
+                while len(cls._worker_tasks) < target:
+                    idx = len(cls._worker_tasks) + 1
+                    task = create_task(
+                        cls._durable_worker_loop(idx),
+                        name=f"simplemem-durable-worker-{idx}",
+                    )
+                    new_workers.append(task)
+                    cls._worker_tasks.append(task)
+                with cls._durable_initialization_lock:
+                    cls._durable_runtime_ready = True
+            except BaseException:
+                # These tasks were created without yielding, so none has begun
+                # processing an accepted job. Leave preexisting workers intact.
+                created = new_workers + ([new_retention] if new_retention else [])
+                for task in created:
+                    task.cancel()
+                cancelled_during_cleanup = False
+                if created:
+                    cleanup = asyncio.gather(*created, return_exceptions=True)
+                    while True:
+                        try:
+                            await asyncio.shield(cleanup)
+                            break
+                        except asyncio.CancelledError:
+                            if cleanup.cancelled():
+                                raise RuntimeError("startup_cleanup_completion_unobservable")
+                            cancelled_during_cleanup = True
+                cls._worker_tasks = [task for task in cls._worker_tasks if task not in new_workers]
+                if new_retention is not None:
+                    cls._retention_task = None
+                if acquired_here:
+                    with cls._durable_initialization_lock:
+                        cls._service_lock_guard.__exit__(None, None, None)
+                        cls._service_lock_guard = None
+                        cls._runtime_event_loop = None
+                        cls._runtime_drained = None
+                if cancelled_during_cleanup:
+                    raise asyncio.CancelledError
+                raise
 
     @classmethod
     async def stop_background_workers(cls) -> None:
         if cls._runtime_lock is None:
             cls._runtime_lock = asyncio.Lock()
         async with cls._runtime_lock:
+            with cls._durable_initialization_lock:
+                if cls._runtime_event_loop is not None and cls._runtime_event_loop is not asyncio.get_running_loop():
+                    raise RuntimeError("simplemem_runtime_event_loop_mismatch")
+                cls._durable_runtime_ready = False
+                drained = cls._runtime_drained
+            # An admitted request may still be performing a Lance mutation or
+            # waiting for a durable job. Keep workers and ownership alive.
+            if drained is not None:
+                await drained.wait()
             if cls._worker_shutdown is not None:
                 cls._worker_shutdown.set()
-            if cls._shared_fastpath_client is not None:
-                try:
-                    await cls._shared_fastpath_client.aclose()
-                except Exception:
-                    pass
-                cls._shared_fastpath_client = None
             if cls._retention_task is not None:
                 cls._retention_task.cancel()
                 await asyncio.gather(cls._retention_task, return_exceptions=True)
                 cls._retention_task = None
-            worker_tasks = tuple(cls._worker_tasks)
-            for task in worker_tasks:
-                task.cancel()
-            if worker_tasks:
-                done, pending = await asyncio.wait(
-                    worker_tasks,
-                    timeout=DURABLE_WORKER_SHUTDOWN_WAIT_S,
-                )
-                for task in done:
-                    if task.cancelled():
-                        continue
-                    try:
-                        task.result()
-                    except Exception as exc:
-                        logging.getLogger(__name__).warning(
-                            "durable_worker_shutdown_error: %s", exc, exc_info=True
-                        )
-                if pending:
-                    logging.getLogger(__name__).warning(
-                        "durable_worker_shutdown_incomplete pending=%s wait_s=%s",
-                        len(pending),
-                        DURABLE_WORKER_SHUTDOWN_WAIT_S,
-                    )
+            # Accepted jobs and their mutation threads must finish before their
+            # batch locks or shared clients are released.
+            if cls._worker_tasks:
+                await asyncio.gather(*cls._worker_tasks)
             cls._worker_tasks = []
+            if cls._shared_fastpath_client is not None:
+                await cls._shared_fastpath_client.aclose()
+                cls._shared_fastpath_client = None
+            with cls._durable_initialization_lock:
+                if cls._service_lock_guard is not None:
+                    cls._service_lock_guard.__exit__(None, None, None)
+                    cls._service_lock_guard = None
+                cls._runtime_event_loop = None
+                cls._runtime_drained = None
 
     @classmethod
     async def _sweep_expired_temporary_review_evidence(cls) -> dict[str, Any]:
@@ -455,96 +530,116 @@ class MCPHandler:
                         max_retries=max(1, int(settings.memory_write_max_retries))
                     )
                     last_lease_recovery = now_monotonic
-                jobs = store.claim_batch(
+                # Hold every job lock from before claim through completion and
+                # any cancellation cleanup; recovery skips live holders.
+                with store.claim_locked_batch(
                     worker_id=worker_id,
                     batch_size=max(1, int(settings.memory_write_batch_max)),
                     lease_seconds=lease_seconds,
-                )
-                if not jobs:
-                    await asyncio.sleep(
-                        max(
-                            0.005, int(settings.memory_write_batch_max_wait_ms) / 1000.0
-                        )
-                    )
-                    continue
-
-                for job in jobs:
-                    job_id = str(job["job_id"])
-                    cls._write_status_by_job_id[job_id] = {
-                        "job_id": job_id,
-                        "kind": str(job["kind"]),
-                        "status": "processing",
-                        "started_at_utc": datetime.now(timezone.utc).isoformat(),
-                        "worker": worker_id,
-                    }
-                    cls._write_status_order.append(job_id)
-                    cls._trim_write_status(
-                        getattr(settings, "memory_write_job_status_limit", 2000)
-                    )
-                    try:
-                        result = await cls._execute_durable_job_with_lease(
-                            store=store,
-                            job=job,
-                            lease_seconds=lease_seconds,
-                        )
-                        if not store.mark_done(
-                            job_id=job_id,
-                            lease_owner=str(job.get("lease_owner", "")),
-                            result=result,
-                        ):
-                            logging.getLogger(__name__).warning(
-                                "durable_job_lease_lost_before_done: %s", job_id
+                ) as jobs:
+                    if not jobs:
+                        await asyncio.sleep(
+                            max(
+                                0.005, int(settings.memory_write_batch_max_wait_ms) / 1000.0
                             )
-                            continue
-                        # A completed durable write changes the local Lance
-                        # corpus.  Clear short-lived retrieval caches before
-                        # clients can observe a stale miss or old ranking.
-                        cls._invalidate_memory_caches()
-                        cls._write_stats["completed"] += 1
-                        cls._user_write_stat(
-                            str(job.get("user_id", "")), "completed"
                         )
+                        continue
+
+                    for job in jobs:
+                        job_id = str(job["job_id"])
                         cls._write_status_by_job_id[job_id] = {
                             "job_id": job_id,
                             "kind": str(job["kind"]),
-                            "status": "done",
-                            "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+                            "status": "processing",
+                            "started_at_utc": datetime.now(timezone.utc).isoformat(),
                             "worker": worker_id,
-                            "result": result,
                         }
-                    except Exception as exc:
-                        status = store.mark_failed(
-                            job_id=job_id,
-                            lease_owner=str(job.get("lease_owner", "")),
-                            error=str(exc),
-                            retryable=True,
-                            max_retries=max(1, int(settings.memory_write_max_retries)),
-                            backoff_base_ms=max(
-                                50, int(settings.memory_write_retry_backoff_base_ms)
-                            ),
+                        cls._write_status_order.append(job_id)
+                        cls._trim_write_status(
+                            getattr(settings, "memory_write_job_status_limit", 2000)
                         )
-                        if status.get("status") == "lease_lost":
-                            logging.getLogger(__name__).warning(
-                                "durable_job_lease_lost_before_failure: %s", job_id
+                        try:
+                            result = await cls._execute_durable_job_with_lease(
+                                store=store,
+                                job=job,
+                                lease_seconds=lease_seconds,
                             )
-                            continue
-                        if status.get("status") == "failed_retryable":
-                            cls._write_stats["retryable_failures"] += 1
+                            if not store.mark_done(
+                                job_id=job_id,
+                                lease_owner=str(job.get("lease_owner", "")),
+                                result=result,
+                            ):
+                                logging.getLogger(__name__).warning(
+                                    "durable_job_lease_lost_before_done: %s", job_id
+                                )
+                                continue
+                            # A completed durable write changes the local Lance
+                            # corpus.  Clear short-lived retrieval caches before
+                            # clients can observe a stale miss or old ranking.
+                            cls._invalidate_memory_caches()
+                            cls._write_stats["completed"] += 1
                             cls._user_write_stat(
-                                str(job.get("user_id", "")), "retryable_failures"
+                                str(job.get("user_id", "")), "completed"
                             )
-                        else:
+                            cls._write_status_by_job_id[job_id] = {
+                                "job_id": job_id,
+                                "kind": str(job["kind"]),
+                                "status": "done",
+                                "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                "worker": worker_id,
+                                "result": result,
+                            }
+                        except CheckpointIntegrityError as exc:
+                            if not store.quarantine_checkpoint(
+                                job_id=job_id, lease_owner=str(job.get("lease_owner", "")), error=str(exc)
+                            ):
+                                logging.getLogger(__name__).warning(
+                                    "durable_job_lease_lost_before_quarantine: %s", job_id
+                                )
+                                continue
+                            logging.getLogger(__name__).error(
+                                "durable_job_checkpoint_quarantined: %s: %s", job_id, exc
+                            )
                             cls._write_stats["failed"] += 1
                             cls._user_write_stat(str(job.get("user_id", "")), "failed")
-                        cls._write_status_by_job_id[job_id] = {
-                            "job_id": job_id,
-                            "kind": str(job["kind"]),
-                            "status": status.get("status", "failed_terminal"),
-                            "completed_at_utc": datetime.now(timezone.utc).isoformat(),
-                            "worker": worker_id,
-                            "error": str(exc),
-                            "attempt_count": status.get("attempt_count"),
-                        }
+                            cls._write_status_by_job_id[job_id] = {
+                                "job_id": job_id, "kind": str(job["kind"]),
+                                "status": "quarantined", "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                "worker": worker_id, "error": str(exc),
+                            }
+                        except Exception as exc:
+                            status = store.mark_failed(
+                                job_id=job_id,
+                                lease_owner=str(job.get("lease_owner", "")),
+                                error=str(exc),
+                                retryable=True,
+                                max_retries=max(1, int(settings.memory_write_max_retries)),
+                                backoff_base_ms=max(
+                                    50, int(settings.memory_write_retry_backoff_base_ms)
+                                ),
+                            )
+                            if status.get("status") == "lease_lost":
+                                logging.getLogger(__name__).warning(
+                                    "durable_job_lease_lost_before_failure: %s", job_id
+                                )
+                                continue
+                            if status.get("status") == "failed_retryable":
+                                cls._write_stats["retryable_failures"] += 1
+                                cls._user_write_stat(
+                                    str(job.get("user_id", "")), "retryable_failures"
+                                )
+                            else:
+                                cls._write_stats["failed"] += 1
+                                cls._user_write_stat(str(job.get("user_id", "")), "failed")
+                            cls._write_status_by_job_id[job_id] = {
+                                "job_id": job_id,
+                                "kind": str(job["kind"]),
+                                "status": status.get("status", "failed_terminal"),
+                                "completed_at_utc": datetime.now(timezone.utc).isoformat(),
+                                "worker": worker_id,
+                                "error": str(exc),
+                                "attempt_count": status.get("attempt_count"),
+                            }
             except asyncio.CancelledError:
                 return
             except Exception as _worker_err:
@@ -590,6 +685,10 @@ class MCPHandler:
             raise RuntimeError("token_manager_not_initialized")
 
         llm_client = client_manager.get_client(api_key)
+        checkpoint_store = cls._durable_store
+        lease_owner = str(job.get("lease_owner", ""))
+        if checkpoint_store is None or not lease_owner:
+            raise RuntimeError("durable_job_checkpoint_unavailable")
 
         if kind == "memory_store":
             entry = cls._build_raw_memory_entry(
@@ -600,6 +699,9 @@ class MCPHandler:
                         f"simplemem:{user_id}:{job_id}:raw",
                     )
                 ),
+            )
+            checkpoint_store.record_job_entries(
+                job_id=job_id, lease_owner=lease_owner, table_name=table_name, entry_ids=[entry.entry_id]
             )
             embedding = await llm_client.create_bounded_semantic_embedding(
                 entry.lossless_restatement
@@ -625,6 +727,15 @@ class MCPHandler:
             temperature=settings.llm_temperature,
             max_retries=settings.llm_max_retries,
             entry_id_namespace=f"simplemem:{user_id}:{job_id}",
+            checkpoint_loader=lambda window, input_hash: checkpoint_store.load_checkpoint(
+                job_id=job_id, lease_owner=lease_owner, window_index=window, input_hash=input_hash
+            ),
+            checkpoint_saver=lambda window, input_hash, entries: checkpoint_store.save_checkpoint(
+                job_id=job_id, lease_owner=lease_owner, window_index=window, input_hash=input_hash, entries=entries
+            ),
+            checkpoint_register=lambda entry_ids: checkpoint_store.record_job_entries(
+                job_id=job_id, lease_owner=lease_owner, table_name=table_name, entry_ids=entry_ids
+            ),
         )
 
         if kind == "memory_add":
@@ -1248,8 +1359,10 @@ class MCPHandler:
 
     def _compute_idempotency_key(self, *, kind: str, args: dict[str, Any]) -> str:
         provided = str(args.get("idempotency_key", "")).strip()
+        if len(provided) > 256:
+            raise ValueError("idempotency_key exceeds 256 characters")
         if provided:
-            return provided[:256]
+            return provided
         if kind == "memory_store":
             core = {
                 "user_id": self.user.user_id,
@@ -1385,18 +1498,22 @@ class MCPHandler:
                 f"{kind} payload exceeds {max_payload_bytes} bytes"
             )
 
-        out = store.enqueue_or_get(
-            user_id=self.user.user_id,
-            kind=kind,
-            idempotency_key=idem,
-            payload=payload,
-            max_inflight_writes=max(
-                10, int(self.settings.memory_queue_max_inflight_writes)
-            ),
-            max_global_inflight_writes=max(
-                10, int(self.settings.memory_queue_max_global_inflight_writes)
-            ),
-        )
+        # Check and enqueue atomically with shutdown's readiness transition.
+        with MCPHandler._durable_initialization_lock:
+            if not MCPHandler._durable_runtime_ready or MCPHandler._service_lock_guard is None:
+                raise DurableRuntimeUnavailable("simplemem_durable_runtime_not_ready")
+            out = store.enqueue_or_get(
+                user_id=self.user.user_id,
+                kind=kind,
+                idempotency_key=idem,
+                payload=payload,
+                max_inflight_writes=max(
+                    10, int(self.settings.memory_queue_max_inflight_writes)
+                ),
+                max_global_inflight_writes=max(
+                    10, int(self.settings.memory_queue_max_global_inflight_writes)
+                ),
+            )
         if out.get("accepted"):
             MCPHandler._write_stats["accepted"] += 1
             MCPHandler._user_write_stat(self.user.user_id, "accepted")
@@ -1431,7 +1548,7 @@ class MCPHandler:
             if not job:
                 return {"status": "missing"}
             status = str(job.get("status", "unknown"))
-            if status in {"done", "failed_terminal"}:
+            if status in {"done", "failed_terminal", "quarantined"}:
                 return job
             if (asyncio.get_running_loop().time() - start) >= timeout_s:
                 return job
@@ -1488,8 +1605,27 @@ class MCPHandler:
                         error={"code": -32602, "message": "Invalid params"},
                     ).to_dict()
                 )
-            response = await self._dispatch(request)
-            return json.dumps(response.to_dict(), ensure_ascii=False)
+            with MCPHandler._durable_initialization_lock:
+                if (
+                    not MCPHandler._durable_runtime_ready
+                    or MCPHandler._service_lock_guard is None
+                    or MCPHandler._runtime_drained is None
+                    or MCPHandler._runtime_event_loop is not asyncio.get_running_loop()
+                ):
+                    return json.dumps(JsonRpcResponse(
+                        id=request.id,
+                        error={"code": -32000, "message": "simplemem_durable_runtime_not_ready", "data": {"retryable": True}},
+                    ).to_dict())
+                MCPHandler._active_runtime_requests += 1
+                MCPHandler._runtime_drained.clear()
+            try:
+                response = await self._dispatch(request)
+                return json.dumps(response.to_dict(), ensure_ascii=False)
+            finally:
+                with MCPHandler._durable_initialization_lock:
+                    MCPHandler._active_runtime_requests -= 1
+                    if MCPHandler._active_runtime_requests == 0:
+                        MCPHandler._runtime_drained.set()
         except json.JSONDecodeError as exc:
             return json.dumps(
                 JsonRpcResponse(
@@ -1622,7 +1758,7 @@ class MCPHandler:
                             },
                             "idempotency_key": {
                                 "type": "string",
-                                "description": "Optional idempotency key",
+                                "description": "Optional idempotency key; at most 256 characters after trimming whitespace",
                             },
                         },
                         "required": ["content"],
@@ -1668,7 +1804,7 @@ class MCPHandler:
                             },
                             "idempotency_key": {
                                 "type": "string",
-                                "description": "Optional idempotency key",
+                                "description": "Optional idempotency key; at most 256 characters after trimming whitespace",
                             },
                         },
                         "required": [],
@@ -1698,7 +1834,7 @@ class MCPHandler:
                             },
                             "idempotency_key": {
                                 "type": "string",
-                                "description": "Optional idempotency key",
+                                "description": "Optional idempotency key; at most 256 characters after trimming whitespace",
                             },
                         },
                         "required": ["dialogues"],
@@ -1868,13 +2004,14 @@ class MCPHandler:
             raise ValueError(f"Unknown tool: {name}")
         try:
             result = await handler(arguments)
-        except MemoryBackendUnavailable as exc:
+        except (MemoryBackendUnavailable, DurableRuntimeUnavailable) as exc:
             payload = {
                 "error": str(exc),
                 "retryable": True,
                 "gated": True,
             }
-            payload.update(exc.details)
+            if isinstance(exc, MemoryBackendUnavailable):
+                payload.update(exc.details)
             payload["error"] = str(exc)
             payload["retryable"] = True
             payload["gated"] = True
@@ -1976,6 +2113,10 @@ class MCPHandler:
             "existing": bool(queued.get("existing", False)),
         }
 
+        if out["status"] == "quarantined":
+            out["error"] = queued.get("last_error")
+            out["retryable"] = False
+
         force_sync = bool(args.get("sync", False)) or (
             not bool(self.settings.memory_add_async_default)
         )
@@ -1990,9 +2131,11 @@ class MCPHandler:
         if status == "done":
             out["status"] = "done"
             out["result"] = waited.get("result")
-        elif status == "failed_terminal":
-            out["status"] = "failed_terminal"
+        elif status in {"failed_terminal", "quarantined"}:
+            out["status"] = status
             out["error"] = waited.get("last_error")
+            if status == "quarantined":
+                out["retryable"] = False
         else:
             out["status"] = "accepted_processing"
         return out
@@ -2017,6 +2160,10 @@ class MCPHandler:
             "existing": bool(queued.get("existing", False)),
         }
 
+        if out["status"] == "quarantined":
+            out["error"] = queued.get("last_error")
+            out["retryable"] = False
+
         force_sync = bool(args.get("sync", False)) or (
             not bool(self.settings.memory_add_async_default)
         )
@@ -2031,9 +2178,11 @@ class MCPHandler:
         if status == "done":
             out["status"] = "done"
             out["result"] = waited.get("result")
-        elif status == "failed_terminal":
-            out["status"] = "failed_terminal"
+        elif status in {"failed_terminal", "quarantined"}:
+            out["status"] = status
             out["error"] = waited.get("last_error")
+            if status == "quarantined":
+                out["retryable"] = False
         else:
             out["status"] = "accepted_processing"
         return out
@@ -2058,6 +2207,10 @@ class MCPHandler:
             "existing": bool(queued.get("existing", False)),
         }
 
+        if out["status"] == "quarantined":
+            out["error"] = queued.get("last_error")
+            out["retryable"] = False
+
         force_sync = bool(args.get("sync", False)) or (
             not bool(self.settings.memory_add_async_default)
         )
@@ -2072,9 +2225,11 @@ class MCPHandler:
         if status == "done":
             out["status"] = "done"
             out["result"] = waited.get("result")
-        elif status == "failed_terminal":
-            out["status"] = "failed_terminal"
+        elif status in {"failed_terminal", "quarantined"}:
+            out["status"] = status
             out["error"] = waited.get("last_error")
+            if status == "quarantined":
+                out["retryable"] = False
         else:
             out["status"] = "accepted_processing"
         return out
@@ -2564,6 +2719,7 @@ class MCPHandler:
         done = int(durable.get("done", 0))
         failed_retryable = int(durable.get("failed_retryable", 0))
         failed_terminal = int(durable.get("failed_terminal", 0))
+        quarantined = int(durable.get("quarantined", 0))
         oldest_pending_age_s = durable.get("oldest_pending_age_s")
         user_stats = MCPHandler._write_stats_by_user.get(self.user.user_id, {})
         retry_rate_window = user_stats.get("retryable_failures", 0) / max(
@@ -2587,6 +2743,7 @@ class MCPHandler:
                 "done": done,
                 "failed_retryable": failed_retryable,
                 "failed_terminal": failed_terminal,
+                "quarantined": quarantined,
                 "oldest_pending_age_s": oldest_pending_age_s,
                 "retry_rate_window": retry_rate_window,
                 "queue_admission_rejects": user_stats.get("rejected_admission", 0),

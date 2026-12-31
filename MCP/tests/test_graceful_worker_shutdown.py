@@ -3,12 +3,11 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-from server import mcp_handler as mcp_handler_module
 from server.mcp_handler import MCPHandler
 
 
-def test_shutdown_observes_configured_workers_as_one_group(monkeypatch) -> None:
-    """A larger worker pool cannot multiply the maintenance drain budget."""
+def test_shutdown_waits_for_workers_to_finish_accepted_work() -> None:
+    """Shutdown signals workers and waits for their accepted work to finish."""
 
     async def scenario() -> None:
         originals = {
@@ -17,35 +16,55 @@ def test_shutdown_observes_configured_workers_as_one_group(monkeypatch) -> None:
             "_worker_tasks": MCPHandler._worker_tasks,
             "_retention_task": MCPHandler._retention_task,
             "_shared_fastpath_client": MCPHandler._shared_fastpath_client,
+            "_durable_runtime_ready": MCPHandler._durable_runtime_ready,
+            "_service_lock_guard": MCPHandler._service_lock_guard,
+            "_runtime_event_loop": MCPHandler._runtime_event_loop,
+            "_runtime_drained": MCPHandler._runtime_drained,
         }
-        observed: list[tuple[int, float]] = []
+        shutdown = asyncio.Event()
+        worker_observed_shutdown = asyncio.Event()
+        release_workers = asyncio.Event()
+        completed: list[bool] = []
 
-        async def idle_worker() -> None:
-            await asyncio.Event().wait()
+        async def worker() -> None:
+            await shutdown.wait()
+            worker_observed_shutdown.set()
+            await release_workers.wait()
+            completed.append(True)
 
-        tasks = [asyncio.create_task(idle_worker()) for _ in range(12)]
-
-        async def observe_group(received, *, timeout):
-            received_tasks = tuple(received)
-            observed.append((len(received_tasks), timeout))
-            await asyncio.gather(*received_tasks, return_exceptions=True)
-            return set(received_tasks), set()
-
-        monkeypatch.setattr(mcp_handler_module.asyncio, "wait", observe_group)
+        tasks = [asyncio.create_task(worker()) for _ in range(12)]
+        stop_task: asyncio.Task | None = None
         try:
             MCPHandler._runtime_lock = asyncio.Lock()
-            MCPHandler._worker_shutdown = asyncio.Event()
+            MCPHandler._worker_shutdown = shutdown
             MCPHandler._worker_tasks = tasks
             MCPHandler._retention_task = None
             MCPHandler._shared_fastpath_client = None
+            MCPHandler._durable_runtime_ready = True
+            MCPHandler._service_lock_guard = None
+            MCPHandler._runtime_event_loop = asyncio.get_running_loop()
+            MCPHandler._runtime_drained = asyncio.Event()
+            MCPHandler._runtime_drained.set()
+            MCPHandler._active_runtime_requests = 0
 
-            await MCPHandler.stop_background_workers()
+            stop_task = asyncio.create_task(MCPHandler.stop_background_workers())
+            await worker_observed_shutdown.wait()
 
-            assert observed == [(12, mcp_handler_module.DURABLE_WORKER_SHUTDOWN_WAIT_S)]
+            assert not stop_task.done()
+            assert all(not task.cancelled() for task in tasks)
+            assert completed == []
+
+            release_workers.set()
+            await stop_task
+
             assert MCPHandler._worker_tasks == []
-            assert all(task.cancelled() for task in tasks)
+            assert len(completed) == len(tasks)
+            assert all(task.done() and not task.cancelled() for task in tasks)
         finally:
+            release_workers.set()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if stop_task is not None and not stop_task.done():
+                await stop_task
             for name, value in originals.items():
                 setattr(MCPHandler, name, value)
 

@@ -93,7 +93,9 @@ def test_exact_retrieval_storage_failure_is_not_cached_as_a_miss():
     MCPHandler._invalidate_memory_caches()
 
 
-def test_jsonrpc_exact_read_failure_is_visible_and_recovers_without_cached_miss():
+def test_jsonrpc_exact_read_failure_is_visible_and_recovers_without_cached_miss(
+    deliver_ready_message,
+):
     MCPHandler._invalidate_memory_caches()
     handler = object.__new__(MCPHandler)
     handler.initialized = True
@@ -115,7 +117,9 @@ def test_jsonrpc_exact_read_failure_is_visible_and_recovers_without_cached_miss(
     }
 
     async def exercise():
-        failed = json.loads(await handler.handle_message(json.dumps(request)))
+        failed = json.loads(
+            await deliver_ready_message(handler, json.dumps(request))
+        )
         assert failed["id"] == 91
         assert failed["error"]["code"] == -32603
         assert not MCPHandler._retrieve_cache
@@ -127,7 +131,9 @@ def test_jsonrpc_exact_read_failure_is_visible_and_recovers_without_cached_miss(
             get_entry=AsyncMock(return_value=None)
         )
         request["id"] = 92
-        recovered = json.loads(await handler.handle_message(json.dumps(request)))
+        recovered = json.loads(
+            await deliver_ready_message(handler, json.dumps(request))
+        )
         assert recovered["id"] == 92 and "error" not in recovered
         result = json.loads(recovered["result"]["content"][0]["text"])
         assert result["total"] == 0

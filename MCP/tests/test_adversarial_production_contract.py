@@ -16,6 +16,12 @@ from server.mcp_handler import MCPHandler
 from server.integrations.openrouter import OpenRouterClient
 
 
+def _claim_abandoned_fixture(store, **kwargs):
+    """Simulate claims whose owner has already lost its execution locks."""
+    with store.claim_locked_batch(**kwargs) as jobs:
+        return jobs
+
+
 def test_settings_fail_closed_when_jwt_secret_is_empty(tmp_path) -> None:
     with pytest.raises(ValueError, match="JWT_SECRET_KEY"):
         Settings(
@@ -113,7 +119,7 @@ def test_durable_queue_recovers_expired_processing_lease(tmp_path) -> None:
         payload={"content": "durable"},
         max_inflight_writes=10,
     )
-    claimed = store.claim_batch(worker_id="worker-a", batch_size=1, lease_seconds=5)
+    claimed = _claim_abandoned_fixture(store, worker_id="worker-a", batch_size=1, lease_seconds=5)
     assert claimed and claimed[0]["job_id"] == queued["job_id"]
 
     with sqlite3.connect(db_path) as conn:
@@ -139,14 +145,14 @@ def test_durable_queue_fences_stale_lease_completion(tmp_path) -> None:
         payload={"content": "durable"},
         max_inflight_writes=10,
     )
-    stale = store.claim_batch(worker_id="worker-a", batch_size=1, lease_seconds=5)[0]
+    stale = _claim_abandoned_fixture(store, worker_id="worker-a", batch_size=1, lease_seconds=5)[0]
     with sqlite3.connect(store.db_path) as conn:
         conn.execute(
             "UPDATE durable_jobs SET lease_expires_at_utc = ? WHERE job_id = ?",
             ("2000-01-01T00:00:00+00:00", queued["job_id"]),
         )
     assert store.recover_expired_leases(max_retries=6) == 1
-    current = store.claim_batch(worker_id="worker-b", batch_size=1, lease_seconds=5)[0]
+    current = _claim_abandoned_fixture(store, worker_id="worker-b", batch_size=1, lease_seconds=5)[0]
     assert store.mark_done(
         job_id=queued["job_id"],
         lease_owner=stale["lease_owner"],
@@ -170,7 +176,7 @@ def test_durable_queue_failed_write_is_retryable_and_reclaimable(tmp_path) -> No
         payload={"content": "durable"},
         max_inflight_writes=10,
     )
-    claimed = store.claim_batch(
+    claimed = _claim_abandoned_fixture(store,
         worker_id="failed-worker", batch_size=1, lease_seconds=5
     )[0]
 
@@ -190,7 +196,7 @@ def test_durable_queue_failed_write_is_retryable_and_reclaimable(tmp_path) -> No
             ("2000-01-01T00:00:00+00:00", queued["job_id"]),
         )
 
-    retry = store.claim_batch(
+    retry = _claim_abandoned_fixture(store,
         worker_id="retry-worker", batch_size=1, lease_seconds=5
     )[0]
     assert retry["job_id"] == queued["job_id"]
@@ -240,7 +246,7 @@ def test_durable_queue_claims_are_fair_across_users(tmp_path) -> None:
         payload={"content": "b"},
         max_inflight_writes=20,
     )
-    claimed = store.claim_batch(
+    claimed = _claim_abandoned_fixture(store,
         worker_id="fair-worker", batch_size=5, lease_seconds=5, max_jobs_per_user=2
     )
     assert {job["user_id"] for job in claimed} == {"user-a", "user-b"}
@@ -263,7 +269,7 @@ def test_durable_queue_purge_removes_only_old_terminal_jobs(tmp_path) -> None:
         payload={"content": "pending"},
         max_inflight_writes=10,
     )
-    claimed = store.claim_batch(worker_id="purge-test", batch_size=2, lease_seconds=5)
+    claimed = _claim_abandoned_fixture(store, worker_id="purge-test", batch_size=2, lease_seconds=5)
     done_claim = next(job for job in claimed if job["job_id"] == done["job_id"])
     assert store.mark_done(
         job_id=done["job_id"],
@@ -292,7 +298,7 @@ def test_durable_queue_retention_boundary_is_explicit(tmp_path) -> None:
             payload={"content": key},
             max_inflight_writes=10,
         )
-        claimed = store.claim_batch(
+        claimed = _claim_abandoned_fixture(store,
             worker_id=f"retention-{key}", batch_size=1, lease_seconds=5
         )[0]
         assert store.mark_done(
@@ -680,10 +686,10 @@ def test_mcp_rejects_cross_user_job_status(tmp_path, monkeypatch) -> None:
     assert result["found"] is False
 
 
-def test_mcp_unknown_method_is_json_rpc_method_not_found() -> None:
+def test_mcp_unknown_method_is_json_rpc_method_not_found(deliver_ready_message) -> None:
     handler = object.__new__(MCPHandler)
     response = asyncio.run(
-        handler.handle_message(
+        deliver_ready_message(handler,
             json.dumps({"jsonrpc": "2.0", "id": "probe", "method": "unknown"})
         )
     )
@@ -749,19 +755,26 @@ def test_worker_does_not_execute_reclaimed_batch_job(tmp_path, monkeypatch) -> N
         payload={"content": "fixture"},
         max_inflight_writes=10,
     )
-    stale_job = store.claim_batch(
+    with store.claim_locked_batch(
         worker_id="original-owner", batch_size=1, lease_seconds=10
-    )[0]
-    with sqlite3.connect(store.db_path) as conn:
-        conn.execute(
-            "UPDATE durable_jobs SET lease_expires_at_utc = ? WHERE job_id = ?",
-            ("2000-01-01T00:00:00+00:00", accepted["job_id"]),
-        )
+    ) as original_jobs:
+        stale_job = original_jobs[0]
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute(
+                "UPDATE durable_jobs SET lease_expires_at_utc = ? WHERE job_id = ?",
+                ("2000-01-01T00:00:00+00:00", accepted["job_id"]),
+            )
+        # Expiry alone cannot reclaim a job while its original executor still
+        # holds the cross-process execution lock.
+        assert store.recover_expired_leases() == 0
+        with store.claim_locked_batch(
+            worker_id="replacement-owner", batch_size=1, lease_seconds=10
+        ) as replacements:
+            assert replacements == []
+
+    # Once the old owner exits, the lease is recoverable and a new owner can
+    # claim it. The stale in-memory job must still fail its owner fence.
     assert store.recover_expired_leases() == 1
-    replacement = store.claim_batch(
-        worker_id="replacement-owner", batch_size=1, lease_seconds=10
-    )[0]
-    assert replacement["job_id"] == stale_job["job_id"]
 
     executed = False
 
@@ -772,14 +785,24 @@ def test_worker_does_not_execute_reclaimed_batch_job(tmp_path, monkeypatch) -> N
 
     monkeypatch.setattr(MCPHandler, "_execute_durable_job", classmethod(execute_fixture))
     try:
-        with pytest.raises(RuntimeError, match="durable_job_lease_lost_before_execution"):
-            asyncio.run(
-                MCPHandler._execute_durable_job_with_lease(
-                    store=store, job=stale_job, lease_seconds=10
+        with store.claim_locked_batch(
+            worker_id="replacement-owner", batch_size=1, lease_seconds=10
+        ) as replacements:
+            replacement = replacements[0]
+            assert replacement["job_id"] == stale_job["job_id"]
+            with pytest.raises(
+                RuntimeError, match="durable_job_lease_lost_before_execution"
+            ):
+                asyncio.run(
+                    MCPHandler._execute_durable_job_with_lease(
+                        store=store, job=stale_job, lease_seconds=10
+                    )
                 )
+            assert executed is False
+            assert (
+                store.get_job(job_id=stale_job["job_id"])["lease_owner"]
+                == "replacement-owner"
             )
-        assert executed is False
-        assert store.get_job(job_id=stale_job["job_id"])["lease_owner"] == "replacement-owner"
     finally:
         store.close()
 
@@ -801,3 +824,278 @@ def test_mcp_malformed_request_is_not_reported_as_internal_error(
     payload = json.loads(response)
 
     assert payload["error"]["code"] == error_code
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("memory_store", {"content": "fixture"}),
+        ("memory_add", {"content": "fixture"}),
+        ("memory_add_batch", {"dialogues": [{"speaker": "user", "content": "fixture"}]}),
+    ],
+)
+def test_distinct_oversize_idempotency_keys_fail_without_enqueue(monkeypatch, deliver_ready_message, tool, arguments) -> None:
+    class ForbiddenStore:
+        def enqueue_or_get(self, **_kwargs):
+            pytest.fail("oversize idempotency key reached the durable store")
+
+    monkeypatch.setattr(MCPHandler, "_durable_store", ForbiddenStore())
+    handler = MCPHandler.__new__(MCPHandler)
+    handler.user = User(user_id="fixture")
+    handler.settings = SimpleNamespace(
+        memory_write_max_content_chars=8192,
+        memory_write_max_metadata_chars=2048,
+    )
+    for suffix in ("A", "B"):
+        request = {"jsonrpc": "2.0", "id": 42, "method": "tools/call", "params": {
+            "name": tool,
+            "arguments": {**arguments, "idempotency_key": "k" * 256 + suffix},
+        }}
+        response = json.loads(asyncio.run(deliver_ready_message(handler, json.dumps(request))))
+        assert response["id"] == 42
+        assert response["error"] == {"code": -32602, "message": "idempotency_key exceeds 256 characters"}
+
+
+def test_idempotency_limit_preserves_valid_keys_and_is_advertised() -> None:
+    handler = MCPHandler.__new__(MCPHandler)
+    handler.user = User(user_id="fixture")
+    assert handler._compute_idempotency_key(kind="memory_store", args={"idempotency_key": "k" * 256}) == "k" * 256
+    assert handler._compute_idempotency_key(kind="memory_store", args={"idempotency_key": "  key  "}) == "key"
+    assert handler._compute_idempotency_key(kind="memory_store", args={"idempotency_key": " " + "k" * 256 + " "}) == "k" * 256
+    assert handler._compute_idempotency_key(kind="memory_store", args={"idempotency_key": " " * 257}) == handler._compute_idempotency_key(kind="memory_store", args={})
+    with pytest.raises(ValueError, match="idempotency_key exceeds 256"):
+        handler._compute_idempotency_key(kind="memory_store", args={"idempotency_key": " " + "k" * 257 + " "})
+    tools = asyncio.run(handler._handle_tools_list({}))["tools"]
+    write_tools = {tool["name"]: tool for tool in tools if tool["name"] in {"memory_store", "memory_add", "memory_add_batch"}}
+    assert set(write_tools) == {"memory_store", "memory_add", "memory_add_batch"}
+    for tool in write_tools.values():
+        schema = tool["inputSchema"]["properties"]["idempotency_key"]
+        assert "maxLength" not in schema
+        assert "256 characters after trimming" in schema["description"]
+
+
+def test_batch_payload_limit_rejects_oversize_before_durable_enqueue(monkeypatch, deliver_ready_message) -> None:
+    class ForbiddenStore:
+        def enqueue_or_get(self, **_kwargs):
+            pytest.fail("oversize payload reached the durable store")
+
+    monkeypatch.setattr(MCPHandler, "_durable_store", ForbiddenStore())
+    handler = MCPHandler.__new__(MCPHandler)
+    handler.user = User(user_id="fixture")
+    handler.settings = SimpleNamespace(
+        memory_write_max_content_chars=8192,
+        memory_write_max_batch_content_chars=32768,
+        memory_write_max_batch_items=16,
+        memory_write_max_payload_bytes=65536,
+    )
+    request = {"jsonrpc": "2.0", "id": 43, "method": "tools/call", "params": {
+        "name": "memory_add_batch",
+        "arguments": {"idempotency_key": "bounded", "dialogues": [{"content": "fixture", "extra": "x" * 70000}]},
+    }}
+    response = json.loads(asyncio.run(deliver_ready_message(handler, json.dumps(request))))
+    assert response["id"] == 43
+    assert response["error"]["code"] == -32602
+    assert "payload exceeds 65536 bytes" in response["error"]["message"]
+
+
+def test_lease_recovery_retries_unprocessed_rows_after_partial_failure(tmp_path) -> None:
+    store = DurableJobStore(str(tmp_path / "lease-recovery.db"))
+    for user in ("user-a", "user-b"):
+        store.enqueue_or_get(user_id=user, kind="memory_store", idempotency_key=user,
+                             payload={"content": user}, max_inflight_writes=10)
+    claimed = _claim_abandoned_fixture(store, worker_id="fixture", batch_size=2, lease_seconds=5)
+    assert len(claimed) == 2
+    conn = store._get_connection()
+    conn.execute("UPDATE durable_jobs SET lease_expires_at_utc = '2000-01-01T00:00:00+00:00'")
+    rows = conn.execute("SELECT job_id FROM durable_jobs WHERE status = 'processing' AND lease_expires_at_utc < ?", (store._utc_now_iso(),)).fetchall()
+    first, second = (str(row["job_id"]) for row in rows)
+    conn.create_function("is_fixture_second_job", 1, lambda job_id: job_id == second)
+    conn.execute("CREATE TRIGGER inject_recovery_error BEFORE UPDATE ON durable_jobs WHEN is_fixture_second_job(OLD.job_id) AND NEW.status = 'failed_retryable' BEGIN SELECT RAISE(ABORT, 'fixture recovery failure'); END")
+    try:
+        with pytest.raises(sqlite3.IntegrityError, match="fixture recovery failure"):
+            store.recover_expired_leases()
+        assert store.get_job(job_id=first)["status"] == "failed_retryable"
+        assert store.get_job(job_id=second)["status"] == "processing"
+        conn.execute("DROP TRIGGER inject_recovery_error")
+        assert store.recover_expired_leases() == 1
+        for job_id in (first, second):
+            row = store.get_job(job_id=job_id)
+            assert row["status"] == "failed_retryable" and row["attempt_count"] == 1
+    finally:
+        store.close()
+
+
+def test_user_credential_is_encrypted_before_durable_storage(tmp_path) -> None:
+    from server.auth.token_manager import TokenManager
+    from server.database.user_store import UserStore
+
+    manager = TokenManager(secret_key="j" * 64, encryption_key="e" * 64)
+    cleartext = "private-fixture-key"
+    user = User(user_id="fixture")
+    user.openrouter_api_key_encrypted = manager.encrypt_api_key(cleartext)
+    assert cleartext not in user.openrouter_api_key_encrypted
+    store = UserStore(str(tmp_path / "users.db"))
+    try:
+        store.create_user(user)
+        stored = store.get_user(user.user_id)
+        assert stored is not None
+        assert cleartext not in stored.openrouter_api_key_encrypted
+        assert manager.decrypt_api_key(stored.openrouter_api_key_encrypted) == cleartext
+    finally:
+        store._get_connection().close()
+
+
+def test_stale_queued_batch_job_is_not_executed_twice(tmp_path, monkeypatch) -> None:
+    """A reclaimed job in another worker's batch must not run a second time."""
+    from collections import deque
+
+    async def scenario():
+        store = DurableJobStore(str(tmp_path / "stale-batch.db"))
+        ids = [
+            store.enqueue_or_get(
+                user_id=user, kind="memory_store", idempotency_key=user,
+                payload={"content": user}, max_inflight_writes=10,
+            )["job_id"]
+            for user in ("fixture-a", "fixture-b")
+        ]
+        settings = SimpleNamespace(
+            memory_write_lease_seconds=90, memory_write_max_retries=6,
+            memory_write_batch_max=2, memory_write_batch_max_wait_ms=10,
+            memory_write_job_status_limit=100, memory_write_retry_backoff_base_ms=100,
+        )
+        monkeypatch.setattr(MCPHandler, "_durable_store", store)
+        monkeypatch.setattr(MCPHandler, "_shared_settings", settings)
+        monkeypatch.setattr(MCPHandler, "_worker_shutdown", asyncio.Event())
+        monkeypatch.setattr(MCPHandler, "_lease_recoveries", 0)
+        monkeypatch.setattr(MCPHandler, "_write_status_by_job_id", {})
+        monkeypatch.setattr(MCPHandler, "_write_status_order", deque())
+        monkeypatch.setattr(MCPHandler, "_write_stats", dict(MCPHandler._write_stats))
+        monkeypatch.setattr(MCPHandler, "_write_stats_by_user", {})
+        monkeypatch.setattr(MCPHandler, "_invalidate_memory_caches", classmethod(lambda cls: None))
+        first_started, release_first = asyncio.Event(), asyncio.Event()
+        second_started, duplicate = asyncio.Event(), asyncio.Event()
+        seen = []
+        stale_id = None
+
+        async def execute_fixture(cls, job):
+            seen.append(job["job_id"])
+            if len(seen) == 1:
+                first_started.set()
+                await release_first.wait()
+            elif job["job_id"] == stale_id:
+                (second_started if seen.count(stale_id) == 1 else duplicate).set()
+            return {"fixture": True}
+
+        monkeypatch.setattr(MCPHandler, "_execute_durable_job", classmethod(execute_fixture))
+        async def until(predicate):
+            while not predicate():
+                await asyncio.sleep(0.01)
+
+        worker_one = asyncio.create_task(MCPHandler._durable_worker_loop(1))
+        worker_two = None
+        try:
+            await asyncio.wait_for(first_started.wait(), 5)
+            stale_id = next(job_id for job_id in ids if job_id != seen[0])
+            assert store.get_job(job_id=stale_id)["status"] == "processing"
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute(
+                    "UPDATE durable_jobs SET lease_expires_at_utc = ? WHERE job_id = ?",
+                    ("2000-01-01T00:00:00+00:00", stale_id),
+                )
+            assert store.recover_expired_leases() == 0
+            worker_two = asyncio.create_task(MCPHandler._durable_worker_loop(2))
+            await asyncio.sleep(0.05)
+            assert not second_started.is_set()
+            assert store.get_job(job_id=stale_id)["attempt_count"] == 0
+            release_first.set()
+            await asyncio.wait_for(second_started.wait(), 5)
+            await asyncio.wait_for(until(lambda: store.get_job(job_id=stale_id)["status"] == "done"), 5)
+            assert not duplicate.is_set() and seen.count(stale_id) == 1
+        finally:
+            MCPHandler._worker_shutdown.set()
+            release_first.set()
+            for task in [worker_one, worker_two]:
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(*(task for task in [worker_one, worker_two] if task is not None), return_exceptions=True)
+            store.close()
+
+    asyncio.run(scenario())
+
+
+def test_lease_recovery_process_crash_preserves_fencing(tmp_path) -> None:
+    """A crash between row recoveries preserves each job and fences old owners."""
+    import os
+    import subprocess
+    import sys
+
+    db = tmp_path / "recovery-crash.db"
+    store = DurableJobStore(str(db))
+    job_ids = [
+        store.enqueue_or_get(
+            user_id=user, kind="memory_store", idempotency_key=user,
+            payload={"content": user}, max_inflight_writes=10,
+        )["job_id"]
+        for user in ("fixture-a", "fixture-b")
+    ]
+    assert len(_claim_abandoned_fixture(store, worker_id="old-worker", batch_size=2, lease_seconds=5)) == 2
+    conn = store._get_connection()
+    conn.execute("UPDATE durable_jobs SET lease_expires_at_utc = '2000-01-01T00:00:00+00:00'")
+    rows = conn.execute(
+        "SELECT job_id FROM durable_jobs WHERE status = 'processing' AND lease_expires_at_utc < ?",
+        (store._utc_now_iso(),),
+    ).fetchall()
+    first, second = (str(row["job_id"]) for row in rows)
+    conn.execute(
+        "CREATE TRIGGER fixture_crash BEFORE UPDATE ON durable_jobs "
+        "WHEN NEW.status = 'failed_retryable' AND crash_on_job(OLD.job_id) "
+        "BEGIN SELECT 1; END"
+    )
+    child = """
+import os, sys
+from server.database.durable_job_store import DurableJobStore
+store = DurableJobStore(sys.argv[1])
+def crash_on_job(job_id):
+    if job_id == sys.argv[2]:
+        os._exit(73)
+    return 0
+store._get_connection().create_function('crash_on_job', 1, crash_on_job)
+store.recover_expired_leases()
+raise SystemExit(99)
+"""
+    env = dict(os.environ)
+    try:
+        proc = subprocess.run([sys.executable, "-c", child, str(db), second], env=env, capture_output=True, text=True)
+        assert proc.returncode == 73, proc.stderr
+        assert store.get_job(job_id=first)["status"] == "failed_retryable"
+        assert store.get_job(job_id=second)["status"] == "processing"
+        conn.execute("DROP TRIGGER fixture_crash")
+        assert store.recover_expired_leases() == 1
+        claimed = _claim_abandoned_fixture(store, worker_id="new-worker", batch_size=2, lease_seconds=5)
+        assert {job["job_id"] for job in claimed} == set(job_ids)
+        for job_id in job_ids:
+            assert not store.mark_done(job_id=job_id, lease_owner="old-worker", result={"stale": True})
+            assert store.mark_done(job_id=job_id, lease_owner="new-worker", result={"fresh": True})
+            assert not store.mark_done(job_id=job_id, lease_owner="new-worker", result={"duplicate": True})
+            assert store.get_job(job_id=job_id)["result"] == {"fresh": True}
+    finally:
+        store.close()
+
+
+def test_pre_execution_fence_rejects_a_reassigned_job(tmp_path, monkeypatch) -> None:
+    store = DurableJobStore(str(tmp_path / "pre-execution-fence.db"))
+    try:
+        job_id = store.enqueue_or_get(user_id="fixture", kind="memory_store", idempotency_key="key", payload={"content": "fixture"}, max_inflight_writes=10)["job_id"]
+        stale = _claim_abandoned_fixture(store, worker_id="old", batch_size=1, lease_seconds=5)[0]
+        store._get_connection().execute("UPDATE durable_jobs SET lease_expires_at_utc = '2000-01-01T00:00:00+00:00' WHERE job_id = ?", (job_id,))
+        assert store.recover_expired_leases() == 1
+        assert _claim_abandoned_fixture(store, worker_id="new", batch_size=1, lease_seconds=5)
+        called = []
+        async def execute_fixture(cls, job):
+            called.append(job)
+        monkeypatch.setattr(MCPHandler, "_execute_durable_job", classmethod(execute_fixture))
+        with pytest.raises(RuntimeError, match="lease_lost_before_execution"):
+            asyncio.run(MCPHandler._execute_durable_job_with_lease(store=store, job=stale, lease_seconds=5))
+        assert called == []
+    finally:
+        store.close()

@@ -21,6 +21,7 @@ def _sha256(content: str) -> str:
 
 
 def _handler(store: MultiTenantVectorStore) -> MCPHandler:
+    store.set_pending_replay_checker(lambda _table_name, _entry_id: False)
     handler = object.__new__(MCPHandler)
     handler.user = User(user_id="delete-test-user")
     handler.user.table_name = "mem_delete"
@@ -108,6 +109,7 @@ def test_memory_delete_requires_digest_and_never_blindly_deletes(tmp_path) -> No
 
 def test_memory_delete_replacement_race_cannot_delete_replacement(tmp_path) -> None:
     store = MultiTenantVectorStore(str(tmp_path / "lancedb"), embedding_dimension=2)
+    store.set_pending_replay_checker(lambda _table_name, _entry_id: False)
     original = "original evidence"
     replacement = "replacement evidence"
 

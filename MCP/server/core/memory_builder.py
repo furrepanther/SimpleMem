@@ -9,12 +9,14 @@ Converts raw dialogues into atomic memory entries through:
 Simplified: Direct processing without buffering.
 """
 
+import hashlib
 import json
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 from datetime import datetime, timezone
 import uuid
 
 from ..auth.models import MemoryEntry, Dialogue
+from ..database.durable_job_store import CheckpointIntegrityError
 from ..database.vector_store import MultiTenantVectorStore
 
 # Type alias for LLM client (duck-typed OpenRouter-compatible client).
@@ -37,6 +39,9 @@ class MemoryBuilder:
         temperature: float = 0.1,
         max_retries: int = 3,
         entry_id_namespace: str = "",
+        checkpoint_loader: Optional[Callable[[int, str], Optional[list[dict[str, Any]]]]] = None,
+        checkpoint_saver: Optional[Callable[[int, str, list[dict[str, Any]]], list[dict[str, Any]]]] = None,
+        checkpoint_register: Optional[Callable[[list[str]], None]] = None,
     ):
         self.client = llm_client
         self.vector_store = vector_store
@@ -46,6 +51,12 @@ class MemoryBuilder:
         self.temperature = temperature
         self.max_retries = max(1, int(max_retries))
         self.entry_id_namespace = str(entry_id_namespace or "").strip()
+        supplied = (checkpoint_loader is not None, checkpoint_saver is not None, checkpoint_register is not None)
+        if any(supplied) and not all(supplied):
+            raise ValueError("checkpoint loader, saver and entry registrar must be provided together")
+        self._checkpoint_loader = checkpoint_loader
+        self._checkpoint_saver = checkpoint_saver
+        self._checkpoint_register = checkpoint_register
 
         # Context from previous processing for deduplication
         self._previous_context: str = ""
@@ -78,7 +89,10 @@ class MemoryBuilder:
         )
 
         # Process immediately
-        entries = await self._generate_memory_entries([dialogue])
+        input_hash = self._checkpoint_input_hash({
+            "kind": "single", "speaker": speaker, "content": content, "timestamp": timestamp or None,
+        }) if self._checkpoint_loader is not None else ""
+        entries = await self._entries_for_window([dialogue], 0, input_hash)
 
         if not entries:
             return {
@@ -150,7 +164,16 @@ class MemoryBuilder:
         for i in range(0, len(dialogue_objects), self.window_size):
             window = dialogue_objects[i : i + self.window_size]
 
-            entries = await self._generate_memory_entries(window)
+            raw_window = dialogues[i : i + self.window_size]
+            input_hash = self._checkpoint_input_hash({
+                "kind": "batch", "window_size": self.window_size,
+                "dialogues": [
+                    {"speaker": item.get("speaker", ""), "content": item.get("content", ""),
+                     "timestamp": item.get("timestamp") or None}
+                    for item in raw_window
+                ],
+            }) if self._checkpoint_loader is not None else ""
+            entries = await self._entries_for_window(window, i // self.window_size, input_hash)
 
             if entries:
                 # Generate embeddings
@@ -174,6 +197,60 @@ class MemoryBuilder:
             "added": len(dialogues),
             "entries_created": total_entries,
         }
+
+    @staticmethod
+    def _checkpoint_input_hash(value: dict[str, Any]) -> str:
+        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _decode_checkpoint(entries: list[dict[str, Any]]) -> List[MemoryEntry]:
+        required = {
+            "entry_id",
+            "lossless_restatement",
+            "keywords",
+            "timestamp",
+            "location",
+            "persons",
+            "entities",
+            "topic",
+        }
+        allowed = required | {"metadata"}
+        if not isinstance(entries, list):
+            raise CheckpointIntegrityError("invalid durable memory checkpoint")
+        decoded = []
+        for item in entries:
+            if (
+                not isinstance(item, dict)
+                or not required.issubset(item)
+                or set(item) - allowed
+                or not isinstance(item["entry_id"], str)
+                or not item["entry_id"]
+                or not isinstance(item["lossless_restatement"], str)
+                or not item["lossless_restatement"].strip()
+                or (
+                    "metadata" in item
+                    and not isinstance(item["metadata"], dict)
+                )
+            ):
+                raise CheckpointIntegrityError("invalid durable memory checkpoint entry")
+            decoded.append(MemoryEntry.from_dict(item))
+        return decoded
+
+    async def _entries_for_window(self, dialogues: List[Dialogue], window_index: int, input_hash: str) -> List[MemoryEntry]:
+        if self._checkpoint_loader is None:
+            return await self._generate_memory_entries(dialogues)
+        saved = self._checkpoint_loader(window_index, input_hash)
+        if saved is None:
+            entries = await self._generate_memory_entries(dialogues)
+            if self._checkpoint_saver is None:
+                raise RuntimeError("durable checkpoint saver unavailable")
+            saved = self._checkpoint_saver(window_index, input_hash, [entry.to_dict() for entry in entries])
+        entries = self._decode_checkpoint(saved)
+        if self._checkpoint_register is None:
+            raise RuntimeError("durable checkpoint entry registrar unavailable")
+        self._checkpoint_register([entry.entry_id for entry in entries])
+        return entries
 
     async def _generate_memory_entries(
         self,
